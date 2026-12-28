@@ -1,0 +1,165 @@
+/// Unit tests and RFC 3164 §5.4 official test vectors for BSD syslog parsing and formatting.
+namespace syslog
+
+test "RFC 3164 §5.4 Example 1 (su: tag + content) round-trips byte-for-byte" {
+    let wire = "<34>Oct 11 22:14:15 mymachine su: 'su root' failed for lonvick on /dev/pts/8"
+    let msg = parse_rfc3164(wire)?
+    assert msg.priority == Priority.new(.Auth, .Critical)
+    assert msg.timestamp == .Some(BsdTimestamp { month: .Oct, day: 11, hour: 22, minute: 14, second: 15 })
+    assert msg.hostname == .Some("mymachine")
+    assert msg.tag == .Some("su")
+    assert msg.proc_id.is_none()
+    assert msg.content == "'su root' failed for lonvick on /dev/pts/8"
+    assert msg.raw_content.is_none()
+    assert msg.format()? == wire
+}
+
+test "RFC 3164 §5.4 Example 2 (single-digit space-padded day, IPv4 host, no tag) round-trips" {
+    let wire = "<13>Feb  5 17:32:18 10.0.0.99 Use the BFG!"
+    let msg = parse_rfc3164(wire)?
+    assert msg.priority == Priority.new(.User, .Notice)
+    assert msg.timestamp == .Some(BsdTimestamp { month: .Feb, day: 5, hour: 17, minute: 32, second: 18 })
+    assert msg.hostname == .Some("10.0.0.99")
+    assert msg.tag.is_none()
+    assert msg.proc_id.is_none()
+    assert msg.content == "Use the BFG!"
+    assert msg.format()? == wire
+}
+
+test "RFC 3164 §5.4 Example 3 and Example 4 relay/non-standard header behavior" {
+    // Example 3: RFC 3164 §5.4 notes that `CST` sits in the HOSTNAME slot.
+    let ex3 = "<165>Aug 24 05:34:00 CST 1987 mymachine myproc[10]: %% It's time to make the do-nuts."
+    let m3 = parse_rfc3164(ex3)?
+    assert m3.priority.code() == 165
+    assert m3.timestamp == .Some(BsdTimestamp { month: .Aug, day: 24, hour: 5, minute: 34, second: 0 })
+    assert m3.hostname == .Some("CST")
+    assert m3.tag.is_none()
+    assert m3.content == "1987 mymachine myproc[10]: %% It's time to make the do-nuts."
+    assert m3.format()? == ex3
+
+    // Example 4: malformed timestamp (`1990 Oct 22 ...`) rejected in strict mode,
+    // accepted as body in lenient/relay mode (`allow_missing_header: true`).
+    let ex4 = "<0>1990 Oct 22 10:52:01 TZ-6 scapegoat.dmz.example.org 10.1.2.3 sched[0]: That's All Folks!"
+    assert (try parse_rfc3164(ex4)) is .Err(.InvalidTimestamp { .. })
+
+    let m4 = parse_rfc3164_with(ex4, ParseOptions.lenient())?
+    assert m4.priority == Priority.new(.Kern, .Emergency)
+    assert m4.timestamp.is_none()
+    assert m4.hostname.is_none()
+    assert m4.tag.is_none()
+    assert m4.content == "1990 Oct 22 10:52:01 TZ-6 scapegoat.dmz.example.org 10.1.2.3 sched[0]: That's All Folks!"
+}
+
+test "RFC 3164 tag, proc_id, empty content, leading space, URL, and clock-time edge cases" {
+    let m_pid = parse_rfc3164("<86>Oct 11 22:14:15 srv-01 sshd[12345]: Accepted publickey for alice")?
+    assert m_pid.tag == .Some("sshd")
+    assert m_pid.proc_id == .Some("12345")
+    assert m_pid.content == "Accepted publickey for alice"
+    assert m_pid.format()? == "<86>Oct 11 22:14:15 srv-01 sshd[12345]: Accepted publickey for alice"
+
+    // Tag with empty content round-trips without trailing space.
+    let m_empty = parse_rfc3164("<34>Oct 11 22:14:15 host cron:")?
+    assert m_empty.tag == .Some("cron")
+    assert m_empty.content == ""
+    assert m_empty.format()? == "<34>Oct 11 22:14:15 host cron:"
+
+    // Content starting with a space keeps its leading space after the single `: ` separator.
+    let m_space = parse_rfc3164("<34>Oct 11 22:14:15 host app:  indented")?
+    assert m_space.tag == .Some("app")
+    assert m_space.content == " indented"
+    assert m_space.format()? == "<34>Oct 11 22:14:15 host app:  indented"
+
+    // URL and HH:MM:SS clock time in body are not misparsed as tags.
+    let m_url = parse_rfc3164("<13>Oct 11 22:14:15 host https://example.com/status")?
+    assert m_url.tag.is_none()
+    assert m_url.content == "https://example.com/status"
+
+    let m_time = parse_rfc3164("<13>Oct 11 22:14:15 host 12:34:56 tick")?
+    assert m_time.tag.is_none()
+    assert m_time.content == "12:34:56 tick"
+
+    // Hostname without any MSG body round-trips cleanly.
+    let m_host_only = parse_rfc3164("<13>Oct 11 22:14:15 host")?
+    assert m_host_only.hostname == .Some("host")
+    assert m_host_only.tag.is_none()
+    assert m_host_only.content == ""
+    assert m_host_only.format()? == "<13>Oct 11 22:14:15 host"
+}
+
+test "RFC 3164 §4.3.3 missing PRI fallback, lenient day, omitted hostname, and IPv6 host" {
+    // Missing PRI rejected in strict mode, defaults to <13> (user.notice) with allow_missing_pri.
+    let raw_plain = "plain packet without priority"
+    assert (try parse_rfc3164(raw_plain)) is .Err(.InvalidPriority { .. })
+
+    let fallback = parse_rfc3164_with(raw_plain, ParseOptions.lenient())?
+    assert fallback.priority == Priority.default_rfc3164()
+    assert fallback.timestamp.is_none()
+    assert fallback.hostname.is_none()
+    assert fallback.content == raw_plain
+
+    // Local `/dev/log`-style message omitting HOSTNAME (`<PRI>Mmm dd hh:mm:ss sshd[42]: hi`).
+    let devlog = parse_rfc3164_with("<34>Oct 11 22:14:15 sshd[42]: hi", ParseOptions.lenient())?
+    assert devlog.timestamp == .Some(BsdTimestamp { month: .Oct, day: 11, hour: 22, minute: 14, second: 15 })
+    assert devlog.hostname.is_none()
+    assert devlog.tag == .Some("sshd")
+    assert devlog.proc_id == .Some("42")
+    assert devlog.content == "hi"
+
+    // IPv6 host ending with `::` is NOT misclassified as a tag even in lenient mode.
+    let ipv6 = parse_rfc3164_with("<34>Oct 11 22:14:15 2001:db8:: app: ok", ParseOptions.lenient())?
+    assert ipv6.hostname == .Some("2001:db8::")
+    assert ipv6.tag == .Some("app")
+    assert ipv6.content == "ok"
+
+    // Lenient zero-padded day (`Feb 05`) and single-space day (`Feb 5`).
+    let zday = parse_rfc3164_with("<13>Feb 05 17:32:18 host msg", ParseOptions.lenient())?
+    assert zday.timestamp == .Some(BsdTimestamp { month: .Feb, day: 5, hour: 17, minute: 32, second: 18 })
+    assert zday.format()? == "<13>Feb  5 17:32:18 host msg"
+}
+
+test "RFC 3164 non-UTF-8 bytes, bounded formatting, UTF-8 safe truncation, and upgrade to RFC 5424" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("<13>Oct 11 22:14:15 host app: ")
+    raw.push_byte(0xFF)
+    raw.push_byte(0xFE)
+    let wire = raw.into_vec()
+
+    assert (try parse_rfc3164_bytes(wire)) is .Err(.InvalidUtf8 { .. })
+    let lenient = parse_rfc3164_bytes_with(wire, ParseOptions.lenient())?
+    assert lenient.raw_content == .Some([0xFF, 0xFE])
+    assert lenient.format_bytes()? == wire
+    assert (try lenient.format()) is .Err(.InvalidUtf8 { .. })
+
+    // Bounded formatting fails when truncate is false, and respects UTF-8 codepoint boundaries when true.
+    let multi = Rfc3164Message.new(Priority.from_u8(13)?)
+        .with_timestamp(BsdTimestamp.new(.Oct, 11, 22, 14, 15)?)
+        .with_hostname("h")
+        .with_content("éééé")
+    // Header `<13>Oct 11 22:14:15 h ` is 22 bytes; each `é` is 2 bytes (`0xC3 0xA9`).
+    assert (try format_rfc3164_with(multi, FormatOptions { max_len: 25, force_utf8_bom: false, truncate: false })) is .Err(.MessageTooLong { .. })
+    // Truncating at 25 bytes must step back to 24 bytes so the second `é` is not split mid-codepoint!
+    let truncated = format_rfc3164_with(multi, FormatOptions { max_len: 25, force_utf8_bom: false, truncate: true })?
+    assert truncated == "<13>Oct 11 22:14:15 h é"
+    assert truncated.len() == 24
+
+    // Upgrade to RFC 5424.
+    let bsd = parse_rfc3164("<34>Feb 29 08:09:10 myhost sshd[77]: ok")?
+    let upgraded = bsd.to_rfc5424(2024, .Fixed { negative: true, hours: 5, minutes: 0 })?
+    assert upgraded.format()? == "<34>1 2024-02-29T08:09:10-05:00 myhost sshd 77 - - ok"
+    // Non-leap year rejects Feb 29 cleanly.
+    assert (try bsd.to_rfc5424(2025, .Utc)) is .Err(.InvalidTimestamp { .. })
+}
+
+test "RFC 3164 validation rejects invalid field combinations" {
+    // Hostname without timestamp is rejected.
+    let host_no_ts = Rfc3164Message.new(Priority.from_u8(13)?).with_hostname("host")
+    assert (try host_no_ts.validate()) is .Err(.InvalidField { field: "hostname", .. })
+
+    // proc_id without tag is rejected.
+    let pid_no_tag = Rfc3164Message.new(Priority.from_u8(13)?).with_proc_id("42")
+    assert (try pid_no_tag.validate()) is .Err(.InvalidField { field: "proc_id", .. })
+
+    // Invalid tag byte (`:`) is rejected.
+    let bad_tag = Rfc3164Message.new(Priority.from_u8(13)?).with_tag("bad:tag")
+    assert (try bad_tag.validate()) is .Err(.InvalidField { field: "tag", .. })
+}

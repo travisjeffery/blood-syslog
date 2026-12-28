@@ -1,0 +1,46 @@
+/// Typed errors for the `syslog` Sans-I/O codec (RFC 5424, RFC 3164, RFC 6587).
+namespace syslog
+
+/// Error returned while parsing, validating, formatting, or framing syslog messages.
+@derive(Eq, Show)
+pub enum Error {
+    /// Input ended before a required field or frame completed.
+    Truncated { at: u64, detail: str }
+    /// Expected a specific syntax delimiter or token.
+    UnexpectedSyntax { at: u64, detail: str }
+    /// Priority (`<PRI>`), facility, or severity value was missing, malformed, or out of range.
+    InvalidPriority { at: u64, detail: str }
+    /// RFC 5424 protocol version field was missing, malformed, or unsupported.
+    InvalidVersion { at: u64, detail: str }
+    /// Timestamp field failed syntax or calendar validation.
+    InvalidTimestamp { at: u64, detail: str }
+    /// Header field (`HOSTNAME`, `APP-NAME`, `PROCID`, `MSGID`, or BSD `TAG`) violated RFC rules.
+    InvalidField { field: str, at: u64, detail: str }
+    /// Structured data element, SD-ID, parameter name, or parameter value was invalid.
+    InvalidStructuredData { at: u64, detail: str }
+    /// Bytes expected to be valid UTF-8 failed RFC 3629 UTF-8 validation.
+    InvalidUtf8 { at: u64, detail: str }
+    /// Message or frame exceeded the configured maximum byte length.
+    MessageTooLong { len: u64, max: u64 }
+    /// RFC 6587 stream framing header, delimiter, or payload constraint was violated.
+    InvalidFrame { at: u64, detail: str }
+    /// Unexpected trailing bytes remained where none were allowed.
+    TrailingBytes { at: u64, remaining: u64 }
+}
+
+/// Returns the byte offset associated with `err`, if one applies.
+pub fn Error.offset(err: Error) -> Option<u64> {
+    match err {
+        .Truncated { at, .. } => .Some(at)
+        .UnexpectedSyntax { at, .. } => .Some(at)
+        .InvalidPriority { at, .. } => .Some(at)
+        .InvalidVersion { at, .. } => .Some(at)
+        .InvalidTimestamp { at, .. } => .Some(at)
+        .InvalidField { at, .. } => .Some(at)
+        .InvalidStructuredData { at, .. } => .Some(at)
+        .InvalidUtf8 { at, .. } => .Some(at)
+        .MessageTooLong { .. } => .None
+        .InvalidFrame { at, .. } => .Some(at)
+        .TrailingBytes { at, .. } => .Some(at)
+    }
+}

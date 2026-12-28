@@ -1,0 +1,413 @@
+/// Syslog PRI, Facility, and Severity definitions per RFC 5424 §6.2.1 and RFC 3164 §4.1.1.
+namespace syslog
+
+/// Maximum valid syslog PRI value (`23 * 8 + 7 = 191`).
+pub const MAX_PRI: u8 = 191
+
+/// Maximum valid syslog facility numeric code (`23`).
+pub const MAX_FACILITY: u8 = 23
+
+/// Maximum valid syslog severity numeric code (`7`).
+pub const MAX_SEVERITY: u8 = 7
+
+/// Default RFC 3164 §4.3.3 priority (`<13>` = `user.notice`) when PRI is absent or invalid.
+pub const DEFAULT_RFC3164_PRI: u8 = 13
+
+/// Syslog message facility (RFC 5424 Table 1 / RFC 3164 Table 1, codes `0..=23`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Facility {
+    /// `0`: kernel messages.
+    Kern
+    /// `1`: user-level messages.
+    User
+    /// `2`: mail system.
+    Mail
+    /// `3`: system daemons.
+    Daemon
+    /// `4`: security/authorization messages.
+    Auth
+    /// `5`: messages generated internally by syslogd.
+    Syslog
+    /// `6`: line printer subsystem.
+    Lpr
+    /// `7`: network news subsystem.
+    News
+    /// `8`: UUCP subsystem.
+    Uucp
+    /// `9`: clock daemon (`cron`).
+    Clock
+    /// `10`: security/authorization messages (private).
+    Authpriv
+    /// `11`: FTP daemon.
+    Ftp
+    /// `12`: NTP subsystem.
+    Ntp
+    /// `13`: log audit.
+    LogAudit
+    /// `14`: log alert.
+    LogAlert
+    /// `15`: clock daemon (note 2).
+    Clock2
+    /// `16`: local use 0.
+    Local0
+    /// `17`: local use 1.
+    Local1
+    /// `18`: local use 2.
+    Local2
+    /// `19`: local use 3.
+    Local3
+    /// `20`: local use 4.
+    Local4
+    /// `21`: local use 5.
+    Local5
+    /// `22`: local use 6.
+    Local6
+    /// `23`: local use 7.
+    Local7
+}
+
+/// Syslog message severity (RFC 5424 Table 2 / RFC 3164 Table 2, codes `0..=7`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Severity {
+    /// `0`: System is unusable.
+    Emergency
+    /// `1`: Action must be taken immediately.
+    Alert
+    /// `2`: Critical conditions.
+    Critical
+    /// `3`: Error conditions.
+    Error
+    /// `4`: Warning conditions.
+    Warning
+    /// `5`: Normal but significant condition.
+    Notice
+    /// `6`: Informational messages.
+    Info
+    /// `7`: Debug-level messages.
+    Debug
+}
+
+/// Decoded syslog Priority (`PRIVAL = facility * 8 + severity`, range `0..=191`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Priority {
+    pub facility: Facility
+    pub severity: Severity
+}
+
+/// Converts a numeric code (`0..=23`) into a [[Facility]].
+pub fn Facility.from_u8(code: u8) -> Facility fails { Error } {
+    match code {
+        0 => .Kern
+        1 => .User
+        2 => .Mail
+        3 => .Daemon
+        4 => .Auth
+        5 => .Syslog
+        6 => .Lpr
+        7 => .News
+        8 => .Uucp
+        9 => .Clock
+        10 => .Authpriv
+        11 => .Ftp
+        12 => .Ntp
+        13 => .LogAudit
+        14 => .LogAlert
+        15 => .Clock2
+        16 => .Local0
+        17 => .Local1
+        18 => .Local2
+        19 => .Local3
+        20 => .Local4
+        21 => .Local5
+        22 => .Local6
+        23 => .Local7
+        _ => fail Error.InvalidPriority {
+            at: 0
+            detail: "facility code $code out of range 0..=23"
+        }
+    }
+}
+
+/// Returns the RFC 5424 numeric code (`0..=23`) for `f`.
+pub fn Facility.code(f: Facility) -> u8 {
+    match f {
+        .Kern => 0
+        .User => 1
+        .Mail => 2
+        .Daemon => 3
+        .Auth => 4
+        .Syslog => 5
+        .Lpr => 6
+        .News => 7
+        .Uucp => 8
+        .Clock => 9
+        .Authpriv => 10
+        .Ftp => 11
+        .Ntp => 12
+        .LogAudit => 13
+        .LogAlert => 14
+        .Clock2 => 15
+        .Local0 => 16
+        .Local1 => 17
+        .Local2 => 18
+        .Local3 => 19
+        .Local4 => 20
+        .Local5 => 21
+        .Local6 => 22
+        .Local7 => 23
+    }
+}
+
+/// Returns the canonical lowercase keyword for `f` (for example `"kern"`, `"auth"`, `"local0"`).
+pub fn Facility.name(f: Facility) -> str {
+    match f {
+        .Kern => "kern"
+        .User => "user"
+        .Mail => "mail"
+        .Daemon => "daemon"
+        .Auth => "auth"
+        .Syslog => "syslog"
+        .Lpr => "lpr"
+        .News => "news"
+        .Uucp => "uucp"
+        .Clock => "clock"
+        .Authpriv => "authpriv"
+        .Ftp => "ftp"
+        .Ntp => "ntp"
+        .LogAudit => "audit"
+        .LogAlert => "alert"
+        .Clock2 => "clock2"
+        .Local0 => "local0"
+        .Local1 => "local1"
+        .Local2 => "local2"
+        .Local3 => "local3"
+        .Local4 => "local4"
+        .Local5 => "local5"
+        .Local6 => "local6"
+        .Local7 => "local7"
+    }
+}
+
+/// Parses a case-insensitive facility keyword (including standard aliases like `"cron"`,
+/// `"security"`, `"logaudit"`, `"logalert"`, and `"cron2"`).
+pub fn Facility.from_name(name: str) -> Facility fails { Error } {
+    let lower = ascii_lower(name)
+    match lower {
+        "kern" | "kernel" => .Kern
+        "user" => .User
+        "mail" => .Mail
+        "daemon" => .Daemon
+        "auth" | "security" => .Auth
+        "syslog" => .Syslog
+        "lpr" => .Lpr
+        "news" => .News
+        "uucp" => .Uucp
+        "clock" | "cron" => .Clock
+        "authpriv" | "security2" => .Authpriv
+        "ftp" => .Ftp
+        "ntp" => .Ntp
+        "audit" | "logaudit" => .LogAudit
+        "alert" | "logalert" => .LogAlert
+        "clock2" | "cron2" => .Clock2
+        "local0" => .Local0
+        "local1" => .Local1
+        "local2" => .Local2
+        "local3" => .Local3
+        "local4" => .Local4
+        "local5" => .Local5
+        "local6" => .Local6
+        "local7" => .Local7
+        _ => fail Error.InvalidPriority {
+            at: 0
+            detail: "unknown facility name '$name'"
+        }
+    }
+}
+
+/// Converts a numeric code (`0..=7`) into a [[Severity]].
+pub fn Severity.from_u8(code: u8) -> Severity fails { Error } {
+    match code {
+        0 => .Emergency
+        1 => .Alert
+        2 => .Critical
+        3 => .Error
+        4 => .Warning
+        5 => .Notice
+        6 => .Info
+        7 => .Debug
+        _ => fail Error.InvalidPriority {
+            at: 0
+            detail: "severity code $code out of range 0..=7"
+        }
+    }
+}
+
+/// Returns the RFC 5424 numeric code (`0..=7`) for `s`.
+pub fn Severity.code(s: Severity) -> u8 {
+    match s {
+        .Emergency => 0
+        .Alert => 1
+        .Critical => 2
+        .Error => 3
+        .Warning => 4
+        .Notice => 5
+        .Info => 6
+        .Debug => 7
+    }
+}
+
+/// Returns the canonical lowercase keyword for `s` (`"emerg"` through `"debug"`).
+pub fn Severity.name(s: Severity) -> str {
+    match s {
+        .Emergency => "emerg"
+        .Alert => "alert"
+        .Critical => "crit"
+        .Error => "err"
+        .Warning => "warning"
+        .Notice => "notice"
+        .Info => "info"
+        .Debug => "debug"
+    }
+}
+
+/// Parses a case-insensitive severity keyword (including aliases such as `"emergency"`,
+/// `"panic"`, `"critical"`, `"error"`, `"warn"`, and `"informational"`).
+pub fn Severity.from_name(name: str) -> Severity fails { Error } {
+    let lower = ascii_lower(name)
+    match lower {
+        "emerg" | "emergency" | "panic" => .Emergency
+        "alert" => .Alert
+        "crit" | "critical" => .Critical
+        "err" | "error" => .Error
+        "warn" | "warning" => .Warning
+        "notice" => .Notice
+        "info" | "informational" => .Info
+        "debug" => .Debug
+        _ => fail Error.InvalidPriority {
+            at: 0
+            detail: "unknown severity name '$name'"
+        }
+    }
+}
+
+/// Constructs a [[Priority]] from `facility` and `severity`.
+pub fn Priority.new(facility: Facility, severity: Severity) -> Priority {
+    Priority { facility, severity }
+}
+
+/// Returns the default RFC 3164 §4.3.3 priority (`<13>`: `user.notice`).
+pub fn Priority.default_rfc3164() -> Priority {
+    Priority { facility: .User, severity: .Notice }
+}
+
+/// Decodes a numeric `PRIVAL` (`0..=191`) into a [[Priority]].
+pub fn Priority.from_u8(code: u8) -> Priority fails { Error } {
+    if code > MAX_PRI {
+        fail Error.InvalidPriority {
+            at: 0
+            detail: "priority value $code out of range 0..=191"
+        }
+    }
+    let facility = Facility.from_u8(code / 8)?
+    let severity = Severity.from_u8(code % 8)?
+    Priority { facility, severity }
+}
+
+/// Returns the combined numeric `PRIVAL` (`facility * 8 + severity`, `0..=191`).
+pub fn Priority.code(p: Priority) -> u8 {
+    p.facility.code() * 8 + p.severity.code()
+}
+
+/// Parses a standalone wire PRI token (`"<0>"` through `"<191>"`, no leading zeros).
+pub fn Priority.parse(text: str) -> Priority fails { Error } {
+    let raw: [u8] = text
+    let pos: u64 = 0
+    let pri = parse_pri_at(raw, mut pos, false)?
+    if pos != raw.len() {
+        fail Error.TrailingBytes { at: pos, remaining: raw.len() - pos }
+    }
+    pri
+}
+
+/// Appends the wire PRI representation (`"<N>"`) to `out`.
+pub fn Priority.format_into(p: Priority, mut out: std.bytes.Bytes) {
+    out.push_byte('<')
+    out.push_u64(p.code().to_u64())
+    out.push_byte('>')
+}
+
+/// Formats `p` as a wire PRI string (`"<0>"` through `"<191>"`).
+pub fn Priority.format(p: Priority) -> str {
+    let out = std.bytes.Bytes.with_capacity(5)
+    p.format_into(mut out)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Parses `<PRIVAL>` starting at `pos`, advancing `pos` past the closing `>`.
+priv fn parse_pri_at(raw: [u8], mut pos: u64, allow_leading_zeros: bool) -> Priority fails { Error } {
+    let start = pos
+    if pos >= raw.len() {
+        fail Error.Truncated { at: pos, detail: "expected '<PRI>' at start of message" }
+    }
+    if raw[pos] != '<' {
+        fail Error.InvalidPriority { at: pos, detail: "priority must begin with '<'" }
+    }
+    pos += 1
+
+    let digit_start = pos
+    let value: u64 = 0
+    let digits: u64 = 0
+    while pos < raw.len() && raw[pos] >= '0' && raw[pos] <= '9' {
+        if digits >= 3 {
+            fail Error.InvalidPriority {
+                at: pos
+                detail: "priority value has more than 3 digits"
+            }
+        }
+        value = value * 10 + (raw[pos] - '0').to_u64()
+        digits += 1
+        pos += 1
+    }
+    if digits == 0 {
+        fail Error.InvalidPriority { at: digit_start, detail: "missing digits inside '<...>'" }
+    }
+    if !allow_leading_zeros && digits > 1 && raw[digit_start] == '0' {
+        fail Error.InvalidPriority {
+            at: digit_start
+            detail: "leading zeros are not allowed in PRI"
+        }
+    }
+    if pos >= raw.len() {
+        fail Error.Truncated { at: pos, detail: "unterminated '<PRI>' (missing '>')" }
+    }
+    if raw[pos] != '>' {
+        fail Error.InvalidPriority { at: pos, detail: "expected '>' closing PRI" }
+    }
+    pos += 1
+
+    if value > MAX_PRI.to_u64() {
+        fail Error.InvalidPriority {
+            at: start
+            detail: "priority value $value exceeds maximum 191"
+        }
+    }
+    let code = value.to_u8()
+    let facility = Facility.from_u8(code / 8)?
+    let severity = Severity.from_u8(code % 8)?
+    Priority { facility, severity }
+}
+
+/// Converts ASCII uppercase letters in `s` to lowercase without mutating non-ASCII bytes.
+priv fn ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? s.clone()
+}

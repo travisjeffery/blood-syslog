@@ -1,0 +1,16 @@
+/// Verification tests ensuring every runnable example executes and yields the expected output.
+namespace syslog_examples
+
+test "example demos execute and produce expected syslog outputs" {
+    let s1 = demo_rfc5424_parse_and_format()?
+    assert s1 == "pri=165 host=mymachine.example.com src=Application bom=true exact=true body=An application event log entry..."
+
+    let s2 = demo_build_structured_message()?
+    assert s2 == "len=296 match=true note=path=\"C:\\logs\\app]\""
+
+    let s3 = demo_rfc3164_and_autodetect()?
+    assert s3 == "is3164=true fac=auth sev=crit upgraded=<34>1 2026-10-11T22:14:15Z mymachine su - - - 'su root' failed for lonvick on /dev/pts/8"
+
+    let s4 = demo_rfc6587_streaming()?
+    assert s4 == "decoded=2 pending=0 m1_5424=true m2_3164=true"
+}

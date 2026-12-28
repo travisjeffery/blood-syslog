@@ -1,0 +1,772 @@
+/// RFC 5424 §6.3 and §7 Structured Data (`SD-ELEMENT`, `SD-ID`, `SD-PARAM`, escaping,
+/// Private Enterprise Number helpers, and IANA-registered elements `timeQuality`, `origin`, `meta`).
+namespace syslog
+
+/// Maximum byte length of an RFC 5424 `SD-NAME` (`SD-ID` or `PARAM-NAME`).
+pub const MAX_SD_NAME_LEN: u64 = 32
+
+/// IANA-registered SD-ID for clock quality metadata (RFC 5424 §7.1).
+pub const SD_TIME_QUALITY: str = "timeQuality"
+
+/// IANA-registered SD-ID for message originator metadata (RFC 5424 §7.2).
+pub const SD_ORIGIN: str = "origin"
+
+/// IANA-registered SD-ID for message sequence and uptime metadata (RFC 5424 §7.3).
+pub const SD_META: str = "meta"
+
+/// A single RFC 5424 §6.3.3 `SD-PARAM` (`name="value"`).
+///
+/// `value` holds the logical unescaped UTF-8 value. Escaping of `"`, `\`, and `]` is applied
+/// automatically during formatting and reversed during parsing.
+@derive(Eq, Show)
+pub struct SdParam {
+    pub name: str
+    pub value: str
+}
+
+/// A single RFC 5424 §6.3.1 `SD-ELEMENT` (`[sd_id param1="val1" param2="val2"]`).
+///
+/// Parameter ordering and repeated parameter names (such as multiple `ip` parameters in
+/// `[origin ...]`, RFC 5424 §7.2.1) are preserved losslessly.
+@derive(Eq, Show)
+pub struct SdElement {
+    pub id: str
+    pub params: Vec<SdParam> = []
+}
+
+/// Collection of RFC 5424 §6.3 structured data elements (`-` when empty, or `1*SD-ELEMENT`).
+@derive(Eq, Show)
+pub struct StructuredData {
+    pub elements: Vec<SdElement> = []
+}
+
+/// Constructs an [[SdParam]] with `name` and `value`.
+pub fn SdParam.new(name: str, value: str) -> SdParam {
+    SdParam { name: name.clone(), value: value.clone() }
+}
+
+/// Validates `param.name` against the RFC 5424 `SD-NAME` grammar.
+pub fn SdParam.validate(param: SdParam) fails { Error } {
+    validate_sd_name(param.name, 0)?
+}
+
+/// Constructs an empty [[SdElement]] with identifier `id`.
+pub fn SdElement.new(id: str) -> SdElement {
+    SdElement { id: id.clone(), params: [] }
+}
+
+/// Appends a parameter to `elem` in place.
+pub fn SdElement.push_param(mut elem: SdElement, name: str, value: str) {
+    elem.params.push(SdParam { name: name.clone(), value: value.clone() })
+}
+
+/// Consumes `elem`, appends a parameter `(name, value)`, and returns the updated element.
+pub fn SdElement.with_param(move elem: SdElement, name: str, value: str) -> SdElement {
+    elem.params.push(SdParam { name: name.clone(), value: value.clone() })
+    elem
+}
+
+/// Returns the first parameter value matching `name` as a borrowed view, or `.None`.
+pub fn SdElement.param_view(elem: SdElement, name: str) -> Option<view str> {
+    for i in 0..elem.params.len() {
+        if elem.params[i].name == name {
+            return .Some(elem.params[i].value)
+        }
+    }
+    .None
+}
+
+/// Returns all parameter values matching `name` in wire order (useful for repeated params like `origin.ip`).
+pub fn SdElement.param_values(elem: SdElement, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..elem.params.len() {
+        if elem.params[i].name == name {
+            out.push(elem.params[i].value.clone())
+        }
+    }
+    out
+}
+
+/// Returns `true` if `elem` contains at least one parameter named `name`.
+pub fn SdElement.has_param(elem: SdElement, name: str) -> bool {
+    for i in 0..elem.params.len() {
+        if elem.params[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `elem.id` does not contain `@` (IANA-reserved SD-ID form per RFC 5424 §6.3.2).
+pub fn SdElement.is_iana_id(elem: SdElement) -> bool {
+    let bs: [u8] = elem.id
+    bs.find_byte(0, bs.len(), '@') == bs.len()
+}
+
+/// Returns the Private Enterprise Number suffix after `@` (for example `"32473"` in
+/// `"exampleSDID@32473"`), or `.None` for IANA-reserved IDs without `@`.
+pub fn SdElement.enterprise_id(elem: SdElement) -> Option<view str> {
+    let bs: [u8] = elem.id
+    let at = bs.find_byte(0, bs.len(), '@')
+    if at < bs.len() && at + 1 < bs.len() {
+        .Some(elem.id[at + 1..bs.len()])
+    } else {
+        .None
+    }
+}
+
+/// Validates `elem.id` and every parameter name in `elem.params`.
+pub fn SdElement.validate(elem: SdElement) fails { Error } {
+    validate_sd_name(elem.id, 0)?
+    for i in 0..elem.params.len() {
+        validate_sd_name(elem.params[i].name, 0)?
+    }
+}
+
+/// Appends the wire encoding (`[id k="v" ...]`) of `elem` to `out`.
+pub fn SdElement.format_into(elem: SdElement, mut out: std.bytes.Bytes) fails { Error } {
+    elem.validate()?
+    out.push_byte('[')
+    out.push_str(elem.id)
+    for i in 0..elem.params.len() {
+        let p = elem.params[i]
+        out.push_byte(' ')
+        out.push_str(p.name)
+        out.push_str("=\"")
+        escape_param_value_into(p.value, mut out)
+        out.push_byte('"')
+    }
+    out.push_byte(']')
+}
+
+/// Formats `elem` as an RFC 5424 `SD-ELEMENT` string.
+pub fn SdElement.format(elem: SdElement) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    elem.format_into(mut out)?
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Returns an empty [[StructuredData]] collection (wire encoding `"-"`).
+pub fn StructuredData.empty() -> StructuredData {
+    StructuredData { elements: [] }
+}
+
+/// Returns `true` when `sd` contains no structured data elements.
+pub fn StructuredData.is_empty(sd: StructuredData) -> bool {
+    sd.elements.is_empty()
+}
+
+/// Returns the number of structured data elements in `sd`.
+pub fn StructuredData.len(sd: StructuredData) -> u64 {
+    sd.elements.len()
+}
+
+/// Appends `elem` to `sd` in place.
+pub fn StructuredData.push(mut sd: StructuredData, move elem: SdElement) {
+    sd.elements.push(move elem)
+}
+
+/// Consumes `sd`, appends `elem`, and returns the updated [[StructuredData]].
+pub fn StructuredData.with_element(move sd: StructuredData, move elem: SdElement) -> StructuredData {
+    sd.elements.push(move elem)
+    sd
+}
+
+/// Returns the first element matching `id` as a borrowed view, or `.None`.
+pub fn StructuredData.get_view(sd: StructuredData, id: str) -> Option<view SdElement> {
+    for i in 0..sd.elements.len() {
+        if sd.elements[i].id == id {
+            return .Some(sd.elements[i])
+        }
+    }
+    .None
+}
+
+/// Returns the first parameter value for `(id, param_name)` as a borrowed view, or `.None`.
+pub fn StructuredData.param_view(sd: StructuredData, id: str, param_name: str) -> Option<view str> {
+    for i in 0..sd.elements.len() {
+        if sd.elements[i].id == id {
+            let elem = sd.elements[i]
+            for j in 0..elem.params.len() {
+                if elem.params[j].name == param_name {
+                    return .Some(elem.params[j].value)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Returns `true` if `sd` contains an element with identifier `id`.
+pub fn StructuredData.contains(sd: StructuredData, id: str) -> bool {
+    for i in 0..sd.elements.len() {
+        if sd.elements[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates all elements in `sd` and enforces RFC 5424 §6.3.2 SD-ID uniqueness.
+pub fn StructuredData.validate(sd: StructuredData) fails { Error } {
+    let seen: Set<str> = Set.new()
+    for i in 0..sd.elements.len() {
+        let elem = sd.elements[i]
+        elem.validate()?
+        if !seen.insert(elem.id.clone()) {
+            fail Error.InvalidStructuredData {
+                at: 0
+                detail: "duplicate SD-ID '${elem.id}' (RFC 5424 §6.3.2)"
+            }
+        }
+    }
+}
+
+/// Parses a standalone RFC 5424 `STRUCTURED-DATA` section (`"-"` or `1*SD-ELEMENT`).
+pub fn StructuredData.parse(text: str) -> StructuredData fails { Error } {
+    StructuredData.parse_bytes(text)?
+}
+
+/// Parses a standalone RFC 5424 `STRUCTURED-DATA` section from raw bytes.
+pub fn StructuredData.parse_bytes(raw: [u8]) -> StructuredData fails { Error } {
+    let pos: u64 = 0
+    let sd = parse_structured_data_at(raw, mut pos, false, false)?
+    if pos != raw.len() {
+        fail Error.TrailingBytes { at: pos, remaining: raw.len() - pos }
+    }
+    sd
+}
+
+/// Appends the RFC 5424 `STRUCTURED-DATA` encoding (`"-"` if empty, otherwise concatenated elements) to `out`.
+pub fn StructuredData.format_into(sd: StructuredData, mut out: std.bytes.Bytes) fails { Error } {
+    sd.validate()?
+    if sd.elements.is_empty() {
+        out.push_byte('-')
+        return
+    }
+    for i in 0..sd.elements.len() {
+        sd.elements[i].format_into(mut out)?
+    }
+}
+
+/// Formats `sd` as an RFC 5424 `STRUCTURED-DATA` string (`"-"` or `[...][...]`).
+pub fn StructuredData.format(sd: StructuredData) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    sd.format_into(mut out)?
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Validates an RFC 5424 §6.3.2 / §6.3.3 `SD-NAME` (`1..=32` `PRINTUSASCII` bytes excluding `=`, ` `, `]`, `"`).
+pub fn validate_sd_name(name: str, at: u64) fails { Error } {
+    let bs: [u8] = name
+    if bs.is_empty() {
+        fail Error.InvalidStructuredData { at, detail: "SD-NAME cannot be empty" }
+    }
+    if bs.len() > MAX_SD_NAME_LEN {
+        fail Error.InvalidStructuredData {
+            at
+            detail: "SD-NAME '$name' exceeds RFC 5424 maximum length of 32 bytes"
+        }
+    }
+    for i in 0..bs.len() {
+        if !is_sd_name_byte(bs[i]) {
+            fail Error.InvalidStructuredData {
+                at: at + i
+                detail: "invalid byte in SD-NAME '$name'"
+            }
+        }
+    }
+}
+
+/// Returns `true` if `pen` matches RFC 5424 §6.3.2 Private Enterprise Number syntax (`digits(.digits)*`).
+pub fn is_valid_enterprise_id(pen: str) -> bool {
+    let bs: [u8] = pen
+    if bs.is_empty() {
+        return false
+    }
+    let seg_len: u64 = 0
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == '.' {
+            if seg_len == 0 {
+                return false
+            }
+            seg_len = 0
+        } else if b >= '0' && b <= '9' {
+            seg_len += 1
+        } else {
+            return false
+        }
+    }
+    seg_len > 0
+}
+
+/// Appends `value` to `out` with RFC 5424 §6.3.3 escaping (`"`, `\`, and `]` prefixed with `\`).
+pub fn escape_param_value_into(value: str, mut out: std.bytes.Bytes) {
+    let bs: [u8] = value
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == '"' || b == '\\' || b == ']' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+}
+
+/// Escapes `"`, `\`, and `]` in `value` according to RFC 5424 §6.3.3.
+pub fn escape_param_value(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    escape_param_value_into(value, mut out)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Unescapes an RFC 5424 §6.3.3 `PARAM-VALUE` byte slice (excluding surrounding quotes).
+///
+/// Per RFC 5424 §6.3.3, `\"`, `\\`, and `\]` unescape to `"`, `\`, and `]`, while `\` followed
+/// by any other byte is preserved verbatim as a literal `\` and that byte. When `strict` is `true`,
+/// unescaped `"` or `]` bytes fail with [[Error.InvalidStructuredData]].
+pub fn unescape_param_value(raw: [u8], strict: bool) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if b == '\\' {
+            if i + 1 >= raw.len() {
+                if strict {
+                    fail Error.InvalidStructuredData {
+                        at: i
+                        detail: "dangling trailing backslash in SD-PARAM value"
+                    }
+                }
+                out.push_byte('\\')
+                i += 1
+            } else {
+                let next = raw[i + 1]
+                if next == '"' || next == '\\' || next == ']' {
+                    out.push_byte(next)
+                } else {
+                    // RFC 5424 §6.3.3: invalid escape sequence preserves both bytes verbatim.
+                    out.push_byte('\\')
+                    out.push_byte(next)
+                }
+                i += 2
+            }
+        } else if strict && (b == '"' || b == ']') {
+            fail Error.InvalidStructuredData {
+                at: i
+                detail: "unescaped '\"' or ']' inside SD-PARAM value"
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { at } => fail Error.InvalidUtf8 {
+            at
+            detail: "SD-PARAM value is not valid UTF-8"
+        }
+    }
+}
+
+/// Clock synchronization state for RFC 5424 §7.1 `[timeQuality ...]`.
+///
+/// Encoding `accuracy_us` inside `.Synced` makes RFC 5424 §7.1.3's forbidden combination
+/// (`isSynced="0"` with `syncAccuracy`) unrepresentable.
+@derive(Copy, Eq, Hash, Show)
+pub enum SyncStatus {
+    /// Clock is not synchronized (`isSynced="0"`).
+    Unsynced
+    /// Clock is synchronized (`isSynced="1"`), optionally reporting maximum inaccuracy in microseconds.
+    Synced { accuracy_us: Option<u64> = .None }
+}
+
+/// Typed RFC 5424 §7.1 `[timeQuality ...]` structured data metadata.
+@derive(Copy, Eq, Hash, Show)
+pub struct TimeQuality {
+    pub tz_known: bool = true
+    pub sync: SyncStatus = .Unsynced
+}
+
+/// Typed RFC 5424 §7.2 `[origin ...]` structured data metadata.
+@derive(Eq, Show)
+pub struct Origin {
+    pub ips: Vec<str> = []
+    pub enterprise_id: Option<str> = .None
+    pub software: Option<str> = .None
+    pub sw_version: Option<str> = .None
+}
+
+/// Typed RFC 5424 §7.3 `[meta ...]` structured data metadata.
+@derive(Eq, Show)
+pub struct Meta {
+    pub sequence_id: Option<u64> = .None
+    pub sys_up_time: Option<u64> = .None
+    pub language: Option<str> = .None
+}
+
+/// Converts `tq` into an RFC 5424 §7.1 `[timeQuality ...]` [[SdElement]].
+pub fn TimeQuality.to_sd_element(tq: TimeQuality) -> SdElement {
+    let elem = SdElement.new(SD_TIME_QUALITY)
+        .with_param("tzKnown", if tq.tz_known { "1" } else { "0" })
+    match tq.sync {
+        .Unsynced => elem.with_param("isSynced", "0")
+        .Synced { accuracy_us } => {
+            let elem = elem.with_param("isSynced", "1")
+            if accuracy_us is .Some(acc) {
+                elem.with_param("syncAccuracy", "$acc")
+            } else {
+                elem
+            }
+        }
+    }
+}
+
+/// Decodes an RFC 5424 §7.1 `[timeQuality ...]` [[SdElement]] into [[TimeQuality]].
+pub fn TimeQuality.from_sd_element(elem: SdElement) -> TimeQuality fails { Error } {
+    if elem.id != SD_TIME_QUALITY {
+        fail Error.InvalidStructuredData {
+            at: 0
+            detail: "expected SD-ID 'timeQuality', got '${elem.id}'"
+        }
+    }
+    let tz_known = match elem.param_view("tzKnown") {
+        .Some("1") => true
+        .Some("0") => false
+        .Some(v) => fail Error.InvalidStructuredData {
+            at: 0
+            detail: "timeQuality.tzKnown must be '0' or '1', got '$v'"
+        }
+        .None => false
+    }
+    let is_synced = match elem.param_view("isSynced") {
+        .Some("1") => true
+        .Some("0") => false
+        .Some(v) => fail Error.InvalidStructuredData {
+            at: 0
+            detail: "timeQuality.isSynced must be '0' or '1', got '$v'"
+        }
+        .None => false
+    }
+    let accuracy_us: Option<u64> = match elem.param_view("syncAccuracy") {
+        .Some(v) => {
+            if !is_synced {
+                fail Error.InvalidStructuredData {
+                    at: 0
+                    detail: "timeQuality.syncAccuracy must not be present when isSynced is 0 (RFC 5424 §7.1.3)"
+                }
+            }
+            let n = try {
+                std.num.parse_u64(v)?
+            } catch {
+                std.Malformed { .. } | std.Overflow => fail Error.InvalidStructuredData {
+                    at: 0
+                    detail: "timeQuality.syncAccuracy '$v' is not a valid u64"
+                }
+            }
+            .Some(n)
+        }
+        .None => .None
+    }
+    let sync: SyncStatus = if is_synced { .Synced { accuracy_us } } else { .Unsynced }
+    TimeQuality { tz_known, sync }
+}
+
+/// Converts `origin` into an RFC 5424 §7.2 `[origin ...]` [[SdElement]].
+pub fn Origin.to_sd_element(origin: Origin) -> SdElement {
+    let elem = SdElement.new(SD_ORIGIN)
+    for i in 0..origin.ips.len() {
+        elem.push_param("ip", origin.ips[i])
+    }
+    if origin.enterprise_id is .Some(eid) {
+        elem.push_param("enterpriseId", eid)
+    }
+    if origin.software is .Some(sw) {
+        elem.push_param("software", sw)
+    }
+    if origin.sw_version is .Some(ver) {
+        elem.push_param("swVersion", ver)
+    }
+    elem
+}
+
+/// Decodes an RFC 5424 §7.2 `[origin ...]` [[SdElement]] into [[Origin]].
+pub fn Origin.from_sd_element(elem: SdElement) -> Origin fails { Error } {
+    if elem.id != SD_ORIGIN {
+        fail Error.InvalidStructuredData {
+            at: 0
+            detail: "expected SD-ID 'origin', got '${elem.id}'"
+        }
+    }
+    let ips = elem.param_values("ip")
+    let enterprise_id: Option<str> = match elem.param_view("enterpriseId") {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    let software: Option<str> = match elem.param_view("software") {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    let sw_version: Option<str> = match elem.param_view("swVersion") {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    Origin { ips, enterprise_id, software, sw_version }
+}
+
+/// Converts `meta` into an RFC 5424 §7.3 `[meta ...]` [[SdElement]].
+pub fn Meta.to_sd_element(meta: Meta) -> SdElement {
+    let elem = SdElement.new(SD_META)
+    if meta.sequence_id is .Some(seq) {
+        elem.push_param("sequenceId", "$seq")
+    }
+    if meta.sys_up_time is .Some(up) {
+        elem.push_param("sysUpTime", "$up")
+    }
+    if meta.language is .Some(lang) {
+        elem.push_param("language", lang)
+    }
+    elem
+}
+
+/// Decodes an RFC 5424 §7.3 `[meta ...]` [[SdElement]] into [[Meta]].
+pub fn Meta.from_sd_element(elem: SdElement) -> Meta fails { Error } {
+    if elem.id != SD_META {
+        fail Error.InvalidStructuredData {
+            at: 0
+            detail: "expected SD-ID 'meta', got '${elem.id}'"
+        }
+    }
+    let sequence_id: Option<u64> = match elem.param_view("sequenceId") {
+        .Some(v) => {
+            let n = try {
+                std.num.parse_u64(v)?
+            } catch {
+                std.Malformed { .. } | std.Overflow => fail Error.InvalidStructuredData {
+                    at: 0
+                    detail: "meta.sequenceId '$v' is not a valid u64"
+                }
+            }
+            .Some(n)
+        }
+        .None => .None
+    }
+    let sys_up_time: Option<u64> = match elem.param_view("sysUpTime") {
+        .Some(v) => {
+            let n = try {
+                std.num.parse_u64(v)?
+            } catch {
+                std.Malformed { .. } | std.Overflow => fail Error.InvalidStructuredData {
+                    at: 0
+                    detail: "meta.sysUpTime '$v' is not a valid u64"
+                }
+            }
+            .Some(n)
+        }
+        .None => .None
+    }
+    let language: Option<str> = match elem.param_view("language") {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    Meta { sequence_id, sys_up_time, language }
+}
+
+/// Builds an RFC 5424 §7.1 `[timeQuality ...]` structured data element.
+pub fn sd_time_quality(quality: TimeQuality) -> SdElement {
+    quality.to_sd_element()
+}
+
+/// Builds an RFC 5424 §7.2 `[origin ...]` structured data element.
+pub fn sd_origin(origin: Origin) -> SdElement {
+    origin.to_sd_element()
+}
+
+/// Builds an RFC 5424 §7.3 `[meta ...]` structured data element.
+pub fn sd_meta(meta: Meta) -> SdElement {
+    meta.to_sd_element()
+}
+
+/// Parses RFC 5424 `STRUCTURED-DATA` (`"-"` or `1*SD-ELEMENT`) starting at `pos`, advancing `pos`.
+priv fn parse_structured_data_at(
+    raw: [u8],
+    mut pos: u64,
+    allow_duplicate_sd_id: bool,
+    allow_unescaped_bracket: bool,
+) -> StructuredData fails { Error } {
+    if pos >= raw.len() {
+        fail Error.Truncated { at: pos, detail: "expected STRUCTURED-DATA ('-' or '[...]') " }
+    }
+    if raw[pos] == '-' && (pos + 1 == raw.len() || raw[pos + 1] == ' ') {
+        pos += 1
+        return StructuredData.empty()
+    }
+    if raw[pos] != '[' {
+        fail Error.InvalidStructuredData {
+            at: pos
+            detail: "expected '-' or '[' to start STRUCTURED-DATA"
+        }
+    }
+
+    let elements: Vec<SdElement> = []
+    let seen: Set<str> = Set.new()
+
+    while pos < raw.len() && raw[pos] == '[' {
+        let elem_start = pos
+        let elem = parse_sd_element_at(raw, mut pos, allow_unescaped_bracket)?
+        if !allow_duplicate_sd_id && !seen.insert(elem.id.clone()) {
+            fail Error.InvalidStructuredData {
+                at: elem_start
+                detail: "duplicate SD-ID '${elem.id}' (RFC 5424 §6.3.2)"
+            }
+        }
+        elements.push(move elem)
+    }
+
+    StructuredData { elements }
+}
+
+/// Parses one `[SD-ID *(SP SD-PARAM)]` starting at `pos` (where `raw[pos] == '['`).
+priv fn parse_sd_element_at(
+    raw: [u8],
+    mut pos: u64,
+    allow_unescaped_bracket: bool,
+) -> SdElement fails { Error } {
+    if pos >= raw.len() || raw[pos] != '[' {
+        fail Error.InvalidStructuredData { at: pos, detail: "expected '[' to start SD-ELEMENT" }
+    }
+    pos += 1
+
+    let id = parse_sd_name_at(raw, mut pos, "SD-ID")?
+    let params: Vec<SdParam> = []
+
+    while pos < raw.len() && raw[pos] == ' ' {
+        pos += 1
+        let name = parse_sd_name_at(raw, mut pos, "PARAM-NAME")?
+        if pos >= raw.len() {
+            fail Error.Truncated { at: pos, detail: "expected '=' after PARAM-NAME '$name'" }
+        }
+        if raw[pos] != '=' {
+            fail Error.InvalidStructuredData {
+                at: pos
+                detail: "expected '=' after PARAM-NAME '$name'"
+            }
+        }
+        pos += 1
+        if pos >= raw.len() {
+            fail Error.Truncated { at: pos, detail: "expected '\"' starting PARAM-VALUE for '$name'" }
+        }
+        if raw[pos] != '"' {
+            fail Error.InvalidStructuredData {
+                at: pos
+                detail: "expected '\"' starting PARAM-VALUE for '$name'"
+            }
+        }
+        pos += 1
+
+        let value = parse_sd_param_value_at(raw, mut pos, allow_unescaped_bracket)?
+        params.push(SdParam { name, value })
+    }
+
+    if pos >= raw.len() {
+        fail Error.Truncated { at: pos, detail: "unterminated SD-ELEMENT (missing ']')" }
+    }
+    if raw[pos] != ']' {
+        fail Error.InvalidStructuredData {
+            at: pos
+            detail: "expected ']' closing SD-ELEMENT '$id'"
+        }
+    }
+    pos += 1
+
+    SdElement { id, params }
+}
+
+/// Parses an RFC 5424 `SD-NAME` starting at `pos`.
+priv fn parse_sd_name_at(raw: [u8], mut pos: u64, label: str) -> str fails { Error } {
+    let start = pos
+    while pos < raw.len() && is_sd_name_byte(raw[pos]) {
+        pos += 1
+    }
+    let len = pos - start
+    if len == 0 {
+        fail Error.InvalidStructuredData { at: start, detail: "missing $label" }
+    }
+    if len > MAX_SD_NAME_LEN {
+        fail Error.InvalidStructuredData {
+            at: start
+            detail: "$label exceeds RFC 5424 maximum length of 32 bytes"
+        }
+    }
+    try {
+        std.text.from_utf8_slice(raw[start..pos])?
+    } catch {
+        std.Malformed { at } => fail Error.InvalidUtf8 {
+            at: start + at
+            detail: "$label is not valid UTF-8"
+        }
+    }
+}
+
+/// Parses a quoted RFC 5424 `PARAM-VALUE` starting immediately after the opening `"`,
+/// consuming up to and including the closing `"`.
+priv fn parse_sd_param_value_at(
+    raw: [u8],
+    mut pos: u64,
+    allow_unescaped_bracket: bool,
+) -> str fails { Error } {
+    let start = pos
+    let buf = std.bytes.Bytes.new()
+    while pos < raw.len() {
+        let b = raw[pos]
+        if b == '"' {
+            pos += 1
+            return try {
+                std.bytes.Bytes.into_str(move buf)?
+            } catch {
+                std.Malformed { at } => fail Error.InvalidUtf8 {
+                    at: start + at
+                    detail: "SD-PARAM value is not valid UTF-8"
+                }
+            }
+        }
+        if b == '\\' {
+            if pos + 1 >= raw.len() {
+                fail Error.Truncated {
+                    at: pos
+                    detail: "unterminated escape sequence in SD-PARAM value"
+                }
+            }
+            let next = raw[pos + 1]
+            if next == '"' || next == '\\' || next == ']' {
+                buf.push_byte(next)
+            } else {
+                // RFC 5424 §6.3.3: invalid escape leaves both bytes intact.
+                buf.push_byte('\\')
+                buf.push_byte(next)
+            }
+            pos += 2
+        } else if b == ']' && !allow_unescaped_bracket {
+            fail Error.InvalidStructuredData {
+                at: pos
+                detail: "unescaped ']' inside SD-PARAM value (RFC 5424 §6.3.3)"
+            }
+        } else {
+            buf.push_byte(b)
+            pos += 1
+        }
+    }
+    fail Error.Truncated { at: start, detail: "unterminated quoted SD-PARAM value" }
+}
+
+/// Returns `true` if `b` is a legal RFC 5424 `SD-NAME` byte (`PRINTUSASCII` except `=`, `]`, `"`).
+priv fn is_sd_name_byte(b: u8) -> bool {
+    is_print_us_ascii(b) && b != '=' && b != ']' && b != '"'
+}
+
+/// Returns `true` if `b` is RFC 5424 `PRINTUSASCII` (`0x21..=0x7E`, i.e., `!`..`~`).
+priv fn is_print_us_ascii(b: u8) -> bool {
+    b >= 33 && b <= 126
+}

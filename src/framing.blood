@@ -1,0 +1,454 @@
+/// RFC 6587 Sans-I/O TCP/TLS syslog stream framing: octet counting (§3.4.1),
+/// non-transparent framing (§3.4.2), auto-detection, and streaming [[FrameDecoder]].
+namespace syslog
+
+/// Default maximum frame payload length (`65_536` bytes) for [[FrameDecoder]].
+pub const DEFAULT_MAX_FRAME_LEN: u64 = 65_536
+
+/// Maximum u64 value divided by 10, used to guard RFC 6587 `MSG-LEN` multiplication overflow.
+priv const U64_MAX_DIV_10: u64 = 1_844_674_407_370_955_161
+
+/// Frame delimiter for RFC 6587 §3.4.2 non-transparent framing.
+@derive(Copy, Eq, Hash, Show)
+pub enum Trailer {
+    /// Line feed (`0x0A`, `\n`).
+    Lf
+    /// Carriage return + line feed (`0x0D 0x0A`, `\r\n`).
+    CrLf
+    /// NUL octet (`0x00`).
+    Nul
+}
+
+/// Framing mode for RFC 6587 TCP/TLS syslog streams.
+@derive(Copy, Eq, Hash, Show)
+pub enum FramingMode {
+    /// RFC 6587 §3.4.1 octet counting (`MSG-LEN SP SYSLOG-MSG`).
+    OctetCounting
+    /// RFC 6587 §3.4.2 non-transparent framing (`SYSLOG-MSG TRAILER`).
+    NonTransparent(Trailer)
+    /// Per-frame auto-detection (`'1'..'9'` selects octet counting; `'<'` selects non-transparent).
+    Auto(Trailer)
+}
+
+/// Configuration for [[FrameDecoder]].
+@derive(Copy, Eq, Show)
+pub struct FramingOptions {
+    /// Framing mode (default `.OctetCounting`).
+    pub mode: FramingMode = .OctetCounting
+    /// Maximum frame payload byte length (`0` means unlimited; default `65_536`).
+    pub max_frame_len: u64 = DEFAULT_MAX_FRAME_LEN
+    /// When using `.Lf` non-transparent framing, also strip a preceding `\r` before `\n`. Default `true`.
+    pub strip_cr_on_lf: bool = true
+    /// When `true`, [[FrameDecoder.finish_frame]] rejects unterminated non-transparent trailing bytes at EOF. Default `false`.
+    pub require_trailing_delimiter: bool = false
+}
+
+/// Sans-I/O streaming RFC 6587 frame decoder.
+///
+/// Feed arbitrary chunks via [[FrameDecoder.feed]] and pull complete frames via
+/// [[FrameDecoder.next_frame]] or decoded messages via [[FrameDecoder.next_message]].
+pub struct FrameDecoder {
+    priv buf: std.bytes.Bytes
+    priv options: FramingOptions
+}
+
+/// Returns default framing options (RFC 6587 octet counting, `65_536`-byte frame limit).
+pub fn FramingOptions.default() -> FramingOptions {
+    FramingOptions {}
+}
+
+/// Returns a copy of `options` with `mode`.
+pub fn FramingOptions.with_mode(options: FramingOptions, mode: FramingMode) -> FramingOptions {
+    FramingOptions { mode, ..options }
+}
+
+/// Returns a copy of `options` with `max_frame_len` (`0` disables the ceiling).
+pub fn FramingOptions.with_max_frame_len(
+    options: FramingOptions,
+    max_frame_len: u64,
+) -> FramingOptions {
+    FramingOptions { max_frame_len, ..options }
+}
+
+/// Encodes `payload` as an RFC 6587 §3.4.1 octet-counted frame (`"<len> <payload>"`).
+pub fn encode_octet_counted(payload: [u8]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 12)
+    encode_octet_counted_into(payload, mut out)?
+    out.into_vec()
+}
+
+/// Appends an RFC 6587 §3.4.1 octet-counted frame for `payload` onto `out`.
+pub fn encode_octet_counted_into(payload: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if payload.is_empty() {
+        fail Error.InvalidFrame {
+            at: 0
+            detail: "RFC 6587 octet-counted frame payload cannot be empty (MSG-LEN must be >= 1)"
+        }
+    }
+    out.push_u64(payload.len())
+    out.push_byte(' ')
+    out.push_bytes(payload)
+}
+
+/// Encodes `payload` as an RFC 6587 §3.4.2 non-transparent frame (`"<payload><trailer>"`).
+pub fn encode_non_transparent(payload: [u8], trailer: Trailer) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 2)
+    encode_non_transparent_into(payload, trailer, mut out)?
+    out.into_vec()
+}
+
+/// Appends an RFC 6587 §3.4.2 non-transparent frame for `payload` onto `out`.
+///
+/// Fails with [[Error.InvalidFrame]] if `payload` is empty or contains bytes forbidden by `trailer`.
+pub fn encode_non_transparent_into(
+    payload: [u8],
+    trailer: Trailer,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if payload.is_empty() {
+        fail Error.InvalidFrame {
+            at: 0
+            detail: "RFC 6587 non-transparent frame payload cannot be empty"
+        }
+    }
+    match trailer {
+        .Lf => {
+            let nl = payload.find_byte(0, payload.len(), '\n')
+            if nl < payload.len() {
+                fail Error.InvalidFrame {
+                    at: nl
+                    detail: "LF-framed syslog payload cannot contain LF (0x0A)"
+                }
+            }
+            out.push_bytes(payload)
+            out.push_byte('\n')
+        }
+        .CrLf => {
+            for i in 0..payload.len() {
+                if payload[i] == '\r' || payload[i] == '\n' {
+                    fail Error.InvalidFrame {
+                        at: i
+                        detail: "CRLF-framed syslog payload cannot contain CR or LF"
+                    }
+                }
+            }
+            out.push_bytes(payload)
+            out.push_byte('\r')
+            out.push_byte('\n')
+        }
+        .Nul => {
+            let nul = payload.find_byte(0, payload.len(), 0)
+            if nul < payload.len() {
+                fail Error.InvalidFrame {
+                    at: nul
+                    detail: "NUL-framed syslog payload cannot contain NUL (0x00)"
+                }
+            }
+            out.push_bytes(payload)
+            out.push_byte(0)
+        }
+    }
+}
+
+/// Formats `msg` and wraps it in an RFC 6587 frame according to `mode` (`.Auto` emits octet counting).
+pub fn encode_message_frame(
+    msg: Message,
+    mode: FramingMode,
+    options: FormatOptions,
+) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(160)
+    encode_message_frame_into(msg, mode, options, mut out)?
+    out.into_vec()
+}
+
+/// Formats `msg` and appends its RFC 6587 frame onto `out`.
+pub fn encode_message_frame_into(
+    msg: Message,
+    mode: FramingMode,
+    options: FormatOptions,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let payload = format_bytes_with(msg, options)?
+    match mode {
+        .OctetCounting | .Auto(_) => encode_octet_counted_into(payload, mut out)?
+        .NonTransparent(trailer) => encode_non_transparent_into(payload, trailer, mut out)?
+    }
+}
+
+/// Creates a [[FrameDecoder]] with `mode` and [[DEFAULT_MAX_FRAME_LEN]].
+pub fn FrameDecoder.new(mode: FramingMode) -> FrameDecoder {
+    FrameDecoder {
+        buf: std.bytes.Bytes.new()
+        options: FramingOptions { mode, ..FramingOptions.default() }
+    }
+}
+
+/// Creates a [[FrameDecoder]] configured with `options`.
+pub fn FrameDecoder.with_options(options: FramingOptions) -> FrameDecoder {
+    FrameDecoder {
+        buf: std.bytes.Bytes.new()
+        options
+    }
+}
+
+/// Appends incoming stream bytes into the decoder's internal buffer.
+pub fn FrameDecoder.feed(mut dec: FrameDecoder, chunk: [u8]) {
+    if !chunk.is_empty() {
+        dec.buf.push_bytes(chunk)
+    }
+}
+
+/// Returns the number of buffered, unconsumed bytes currently held by `dec`.
+pub fn FrameDecoder.pending_len(dec: FrameDecoder) -> u64 {
+    dec.buf.len()
+}
+
+/// Returns `true` when `dec` has no buffered bytes.
+pub fn FrameDecoder.is_empty(dec: FrameDecoder) -> bool {
+    dec.buf.is_empty()
+}
+
+/// Discards all buffered bytes in `dec`.
+pub fn FrameDecoder.clear(mut dec: FrameDecoder) {
+    dec.buf.clear()
+}
+
+/// Returns the next complete framed syslog payload, or `.None` if more bytes are required.
+pub fn FrameDecoder.next_frame(mut dec: FrameDecoder) -> Option<Vec<u8>> fails { Error } {
+    if dec.buf.is_empty() {
+        return .None
+    }
+    match dec.options.mode {
+        .OctetCounting => decode_octet_counted_frame(mut dec.buf, dec.options.max_frame_len)?
+        .NonTransparent(trailer) => decode_non_transparent_frame(
+            mut dec.buf,
+            trailer,
+            dec.options.max_frame_len,
+            dec.options.strip_cr_on_lf,
+        )?
+        .Auto(trailer) => {
+            let first = dec.buf.view_of()[0]
+            if first >= '1' && first <= '9' {
+                decode_octet_counted_frame(mut dec.buf, dec.options.max_frame_len)?
+            } else if first == '<' {
+                decode_non_transparent_frame(
+                    mut dec.buf,
+                    trailer,
+                    dec.options.max_frame_len,
+                    dec.options.strip_cr_on_lf,
+                )?
+            } else {
+                fail Error.InvalidFrame {
+                    at: 0
+                    detail: "auto framing expects '1'..'9' (octet counting) or '<' (non-transparent)"
+                }
+            }
+        }
+    }
+}
+
+/// Extracts the next complete frame and parses it into a [[Message]] using `options`.
+///
+/// If framing succeeds and message parsing fails, the bad frame has already been consumed so
+/// subsequent frames on the stream can still be processed.
+pub fn FrameDecoder.next_message(
+    mut dec: FrameDecoder,
+    options: ParseOptions,
+) -> Option<Message> fails { Error } {
+    match dec.next_frame()? {
+        .Some(frame) => .Some(parse_bytes_with(frame, options)?)
+        .None => .None
+    }
+}
+
+/// Flushes the decoder at transport EOF, returning any final frame or failing on truncation.
+///
+/// - In `.OctetCounting` (or `.Auto` with an in-progress octet-counted header), any leftover
+///   bytes fail with [[Error.Truncated]].
+/// - In `.NonTransparent` (or `.Auto` starting with `<`), leftover bytes are returned as the
+///   final frame unless `options.require_trailing_delimiter` is `true` or `max_frame_len` is exceeded.
+pub fn FrameDecoder.finish_frame(mut dec: FrameDecoder) -> Option<Vec<u8>> fails { Error } {
+    if dec.next_frame()? is .Some(frame) {
+        return .Some(frame)
+    }
+    if dec.buf.is_empty() {
+        return .None
+    }
+    match dec.options.mode {
+        .OctetCounting => fail Error.Truncated {
+            at: dec.buf.len()
+            detail: "incomplete RFC 6587 octet-counted frame at EOF"
+        }
+        .Auto(_) => {
+            let first = dec.buf.view_of()[0]
+            if first >= '1' && first <= '9' {
+                fail Error.Truncated {
+                    at: dec.buf.len()
+                    detail: "incomplete RFC 6587 octet-counted frame at EOF"
+                }
+            }
+            if first != '<' {
+                fail Error.InvalidFrame {
+                    at: 0
+                    detail: "unexpected trailing byte at EOF in auto framing mode"
+                }
+            }
+            finish_non_transparent_tail(mut dec)?
+        }
+        .NonTransparent(_) => finish_non_transparent_tail(mut dec)?
+    }
+}
+
+/// Flushes the decoder at transport EOF and parses any final frame into a [[Message]].
+pub fn FrameDecoder.finish_message(
+    mut dec: FrameDecoder,
+    options: ParseOptions,
+) -> Option<Message> fails { Error } {
+    match dec.finish_frame()? {
+        .Some(frame) => .Some(parse_bytes_with(frame, options)?)
+        .None => .None
+    }
+}
+
+priv fn finish_non_transparent_tail(mut dec: FrameDecoder) -> Option<Vec<u8>> fails { Error } {
+    if dec.options.require_trailing_delimiter {
+        fail Error.Truncated {
+            at: dec.buf.len()
+            detail: "unterminated non-transparent frame at EOF"
+        }
+    }
+    let len = dec.buf.len()
+    if dec.options.max_frame_len > 0 && len > dec.options.max_frame_len {
+        fail Error.MessageTooLong { len, max: dec.options.max_frame_len }
+    }
+    let frame = dec.buf.view_of().to_vec()
+    dec.buf.clear()
+    .Some(frame)
+}
+
+priv fn decode_octet_counted_frame(
+    mut buf: std.bytes.Bytes,
+    max_frame_len: u64,
+) -> Option<Vec<u8>> fails { Error } {
+    let view = buf.view_of()
+    if view.is_empty() {
+        return .None
+    }
+    if view[0] < '1' || view[0] > '9' {
+        fail Error.InvalidFrame {
+            at: 0
+            detail: "RFC 6587 octet-counted frame length must start with '1'..'9'"
+        }
+    }
+
+    let i: u64 = 0
+    let msg_len: u64 = 0
+    while i < view.len() && is_ascii_digit(view[i]) {
+        let d = (view[i] - '0').to_u64()
+        if msg_len > U64_MAX_DIV_10 || (msg_len == U64_MAX_DIV_10 && d > 5) {
+            fail Error.InvalidFrame {
+                at: i
+                detail: "RFC 6587 octet-counted frame length overflows u64"
+            }
+        }
+        msg_len = msg_len * 10 + d
+        if max_frame_len > 0 && msg_len > max_frame_len {
+            fail Error.MessageTooLong { len: msg_len, max: max_frame_len }
+        }
+        i += 1
+    }
+
+    // Still reading the length header digits.
+    if i == view.len() {
+        return .None
+    }
+    if view[i] != ' ' {
+        fail Error.InvalidFrame {
+            at: i
+            detail: "expected space after RFC 6587 octet-counted frame length"
+        }
+    }
+
+    let header_len = i + 1
+    if view.len() - header_len < msg_len {
+        return .None
+    }
+
+    let total = header_len + msg_len
+    let frame = view[header_len..total].to_vec()
+    buf.consume(total)
+    .Some(frame)
+}
+
+priv fn decode_non_transparent_frame(
+    mut buf: std.bytes.Bytes,
+    trailer: Trailer,
+    max_frame_len: u64,
+    strip_cr_on_lf: bool,
+) -> Option<Vec<u8>> fails { Error } {
+    let view = buf.view_of()
+    if view.is_empty() {
+        return .None
+    }
+
+    match trailer {
+        .Lf => {
+            let nl = view.find_byte(0, view.len(), '\n')
+            if nl == view.len() {
+                let slack: u64 = if strip_cr_on_lf { 1 } else { 0 }
+                if max_frame_len > 0 && view.len() > max_frame_len + slack {
+                    fail Error.MessageTooLong { len: view.len(), max: max_frame_len }
+                }
+                return .None
+            }
+            let payload_end = if strip_cr_on_lf && nl > 0 && view[nl - 1] == '\r' {
+                nl - 1
+            } else {
+                nl
+            }
+            if max_frame_len > 0 && payload_end > max_frame_len {
+                fail Error.MessageTooLong { len: payload_end, max: max_frame_len }
+            }
+            let frame = view[0..payload_end].to_vec()
+            buf.consume(nl + 1)
+            .Some(frame)
+        }
+        .CrLf => {
+            let nl = view.find_byte(0, view.len(), '\n')
+            if nl == view.len() {
+                if max_frame_len > 0 && view.len() > max_frame_len + 1 {
+                    fail Error.MessageTooLong { len: view.len(), max: max_frame_len }
+                }
+                return .None
+            }
+            if nl == 0 || view[nl - 1] != '\r' {
+                fail Error.InvalidFrame {
+                    at: nl
+                    detail: "expected CRLF trailer, found bare LF"
+                }
+            }
+            let payload_end = nl - 1
+            if max_frame_len > 0 && payload_end > max_frame_len {
+                fail Error.MessageTooLong { len: payload_end, max: max_frame_len }
+            }
+            let frame = view[0..payload_end].to_vec()
+            buf.consume(nl + 1)
+            .Some(frame)
+        }
+        .Nul => {
+            let nul = view.find_byte(0, view.len(), 0)
+            if nul == view.len() {
+                if max_frame_len > 0 && view.len() > max_frame_len {
+                    fail Error.MessageTooLong { len: view.len(), max: max_frame_len }
+                }
+                return .None
+            }
+            if max_frame_len > 0 && nul > max_frame_len {
+                fail Error.MessageTooLong { len: nul, max: max_frame_len }
+            }
+            let frame = view[0..nul].to_vec()
+            buf.consume(nul + 1)
+            .Some(frame)
+        }
+    }
+}

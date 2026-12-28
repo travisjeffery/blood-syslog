@@ -1,0 +1,509 @@
+/// `pkg/verify` property tests, arbitrary-byte fuzz properties, and exhaustive state-space
+/// model checking for `blood-syslog`.
+namespace syslog
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n = t.uint_span(0, max_len)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _i in 0..n {
+        out.push(t.draw<u8>())
+    }
+    out
+}
+
+priv fn draw_print_us_ascii(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
+    let n = t.uint_span(min_len, max_len)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _i in 0..n {
+        let b = t.uint_span(33, 126).to_u8()
+        out.push_byte(b)
+    }
+    let s = std.bytes.Bytes.into_str(move out) ?? "x"
+    // Avoid `"-"` since RFC 5424 reserves lone `"-"` for NILVALUE.
+    if s == "-" { "a" } else { s }
+}
+
+priv fn draw_sd_name(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
+    let alphabet: [u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-@."
+    let n = t.uint_span(min_len, max_len)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _i in 0..n {
+        let idx = t.pick(alphabet.len())
+        out.push_byte(alphabet[idx])
+    }
+    std.bytes.Bytes.into_str(move out) ?? "id"
+}
+
+priv fn draw_param_value(mut t: std.Tape, max_len: u64) -> str {
+    let n = t.uint_span(0, max_len)
+    let out = std.bytes.Bytes.with_capacity(n * 2)
+    for _i in 0..n {
+        let kind = t.pick(10)
+        match kind {
+            0 => out.push_byte('"')
+            1 => out.push_byte('\\')
+            2 => out.push_byte(']')
+            3 => out.push_byte('[')
+            4 => out.push_byte(' ')
+            5 => out.push_byte('\n')
+            6 => out.push_str("é")
+            7 => out.push_str("🚀")
+            _ => out.push_byte(t.uint_span(33, 126).to_u8())
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn draw_rfc5424_timestamp(mut t: std.Tape) -> Timestamp {
+    let year = t.uint_span(0, 9999).to_u16()
+    let month = t.uint_span(1, 12).to_u8()
+    let max_d = days_in_month(year, month).to_u64()
+    let day = t.uint_span(1, max_d).to_u8()
+    let hour = t.uint_span(0, 23).to_u8()
+    let minute = t.uint_span(0, 59).to_u8()
+    let second = t.uint_span(0, 59).to_u8()
+
+    let frac_digits = t.uint_span(0, 6).to_u8()
+    let microsecond: u32 = if frac_digits == 0 {
+        0
+    } else {
+        let max_scaled = pow10_u32(frac_digits) - 1
+        let scaled = t.uint_span(0, max_scaled.to_u64()).to_u32()
+        scaled * pow10_u32(6 - frac_digits)
+    }
+
+    let off_kind = t.pick(4)
+    let offset: TimeOffset = match off_kind {
+        0 => .Utc
+        1 => .UnknownLocal
+        2 => .Fixed {
+            negative: false
+            hours: t.uint_span(0, 23).to_u8()
+            minutes: t.uint_span(0, 59).to_u8()
+        }
+        _ => {
+            let oh = t.uint_span(0, 23).to_u8()
+            let om = t.uint_span(0, 59).to_u8()
+            if oh == 0 && om == 0 {
+                .UnknownLocal
+            } else {
+                .Fixed { negative: true, hours: oh, minutes: om }
+            }
+        }
+    }
+
+    Timestamp { year, month, day, hour, minute, second, microsecond, frac_digits, offset }
+}
+
+priv fn draw_bsd_timestamp(mut t: std.Tape) -> BsdTimestamp {
+    let m_num = t.uint_span(1, 12).to_u8()
+    let month = Month.from_u8(m_num) ?? .Jan
+    let max_d = days_in_month(2000, m_num).to_u64()
+    BsdTimestamp {
+        month
+        day: t.uint_span(1, max_d).to_u8()
+        hour: t.uint_span(0, 23).to_u8()
+        minute: t.uint_span(0, 59).to_u8()
+        second: t.uint_span(0, 59).to_u8()
+    }
+}
+
+priv fn draw_rfc5424_message(mut t: std.Tape) -> Rfc5424Message {
+    let pri_code = t.uint_span(0, MAX_PRI.to_u64()).to_u8()
+    let priority = Priority.from_u8(pri_code) ?? Priority.default_rfc3164()
+    let timestamp: Option<Timestamp> = if t.pick(2) == 0 { .None } else { .Some(draw_rfc5424_timestamp(mut t)) }
+    let hostname: Option<str> = if t.pick(2) == 0 { .None } else { .Some(draw_print_us_ascii(mut t, 1, 32)) }
+    let app_name: Option<str> = if t.pick(2) == 0 { .None } else { .Some(draw_print_us_ascii(mut t, 1, 24)) }
+    let proc_id: Option<str> = if t.pick(2) == 0 { .None } else { .Some(draw_print_us_ascii(mut t, 1, 16)) }
+    let msg_id: Option<str> = if t.pick(2) == 0 { .None } else { .Some(draw_print_us_ascii(mut t, 1, 16)) }
+
+    let sd = StructuredData.empty()
+    let sd_count = t.uint_span(0, 3)
+    for i in 0..sd_count {
+        // Prefix with index so generated SD-IDs are always unique (RFC 5424 §6.3.2).
+        let id = "sd${i}_${draw_sd_name(mut t, 1, 12)}@32473"
+        let elem = SdElement.new(id)
+        let param_count = t.uint_span(0, 4)
+        for _j in 0..param_count {
+            let pname = draw_sd_name(mut t, 1, 12)
+            let pval = draw_param_value(mut t, 18)
+            elem.push_param(pname, pval)
+        }
+        sd.push(move elem)
+    }
+
+    let msg_kind = t.pick(4)
+    let msg: MsgPayload = match msg_kind {
+        0 => .None
+        1 => .Utf8 { text: draw_param_value(mut t, 32), bom: false }
+        2 => .Utf8 { text: draw_param_value(mut t, 32), bom: true }
+        _ => {
+            // Non-UTF-8 raw MSG-ANY payload (does not start with BOM).
+            let raw = draw_bytes(mut t, 16)
+            raw.push(0xFF)
+            if starts_with_utf8_bom(raw) {
+                raw[0] = 0xEE
+            }
+            .Bytes(move raw)
+        }
+    }
+
+    Rfc5424Message {
+        priority
+        version: 1
+        timestamp
+        hostname
+        app_name
+        proc_id
+        msg_id
+        structured_data: sd
+        msg
+    }
+}
+
+priv fn draw_rfc3164_tag(mut t: std.Tape) -> str {
+    let alphabet: [u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-./"
+    let n = t.uint_span(1, 20)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _i in 0..n {
+        out.push_byte(alphabet[t.pick(alphabet.len())])
+    }
+    std.bytes.Bytes.into_str(move out) ?? "app"
+}
+
+priv fn draw_rfc3164_message(mut t: std.Tape) -> Rfc3164Message {
+    let pri_code = t.uint_span(0, MAX_PRI.to_u64()).to_u8()
+    let priority = Priority.from_u8(pri_code) ?? Priority.default_rfc3164()
+    let ts = draw_bsd_timestamp(mut t)
+    let host = draw_print_us_ascii(mut t, 1, 24)
+    let has_tag = t.pick(3) != 0
+    let tag: Option<str> = if has_tag { .Some(draw_rfc3164_tag(mut t)) } else { .None }
+    let proc_id: Option<str> = if has_tag && t.pick(2) == 1 {
+        .Some("${t.uint_span(1, 99999)}")
+    } else {
+        .None
+    }
+    let body = if has_tag {
+        draw_param_value(mut t, 32)
+    } else {
+        // Without a tag, prefix with `"msg "` so body cannot accidentally form `word:`.
+        "msg ${draw_param_value(mut t, 24)}"
+    }
+    Rfc3164Message {
+        priority
+        timestamp: .Some(ts)
+        hostname: .Some(host)
+        tag
+        proc_id
+        content: body
+        raw_content: .None
+    }
+}
+
+test "verify: RFC 5424 timestamps round-trip losslessly across calendar, precision, and offsets" {
+    verify.property(seed: 101, trials: 300) { mut t =>
+        let ts = draw_rfc5424_timestamp(mut t)
+        let ok: Result<bool, Error> = try {
+            let wire = ts.format()?
+            let back = Timestamp.parse(wire)?
+            .Ok(back == ts)
+        } catch {
+            e => .Err(e)
+        }
+        ok == .Ok(true)
+    }
+}
+
+test "verify: RFC 3164 BSD timestamps always format to 15 bytes and round-trip losslessly" {
+    verify.property(seed: 102, trials: 300) { mut t =>
+        let ts = draw_bsd_timestamp(mut t)
+        let ok: Result<bool, Error> = try {
+            let wire = ts.format()?
+            let back = BsdTimestamp.parse(wire)?
+            .Ok(wire.len() == 15 && back == ts)
+        } catch {
+            e => .Err(e)
+        }
+        ok == .Ok(true)
+    }
+}
+
+test "verify: SD-PARAM escaping round-trips for arbitrary UTF-8 strings with quotes, slashes, and brackets" {
+    verify.property(seed: 103, trials: 300) { mut t =>
+        let val = draw_param_value(mut t, 48)
+        let escaped = escape_param_value(val)
+        let back: Result<str, Error> = try {
+            .Ok(unescape_param_value(escaped, true)?)
+        } catch {
+            e => .Err(e)
+        }
+        back == .Ok(val)
+    }
+}
+
+test "verify: RFC 5424 messages round-trip through format_rfc5424_bytes, parse_rfc5424_bytes, and auto-detect parse_bytes" {
+    verify.property(seed: 201, trials: 250) { mut t =>
+        let msg = draw_rfc5424_message(mut t)
+        let ok: Result<bool, Error> = try {
+            let wire = format_rfc5424_bytes(msg)?
+            let parsed = parse_rfc5424_bytes(wire)?
+            let auto = parse_bytes(wire)?
+            .Ok(parsed == msg && auto == .Rfc5424(msg))
+        } catch {
+            e => .Err(e)
+        }
+        ok == .Ok(true)
+    }
+}
+
+test "verify: RFC 3164 messages round-trip through format_rfc3164_bytes, parse_rfc3164_bytes, and auto-detect parse_bytes" {
+    verify.property(seed: 202, trials: 250) { mut t =>
+        let msg = draw_rfc3164_message(mut t)
+        let ok: Result<bool, Error> = try {
+            let wire = format_rfc3164_bytes(msg)?
+            let parsed = parse_rfc3164_bytes(wire)?
+            let auto = parse_bytes(wire)?
+            .Ok(parsed == msg && auto == .Rfc3164(msg))
+        } catch {
+            e => .Err(e)
+        }
+        ok == .Ok(true)
+    }
+}
+
+test "verify: RFC 6587 mixed octet-counted and non-transparent streams reassemble identically across arbitrary chunk splits" {
+    verify.property(seed: 301, trials: 200) { mut t =>
+        let count = t.uint_span(1, 5)
+        let expected: Vec<Message> = []
+        let wire = std.bytes.Bytes.new()
+        let enc_ok = true
+
+        for _i in 0..count {
+            let is_5424 = t.pick(2) == 0
+            let msg: Message = if is_5424 {
+                .Rfc5424(draw_rfc5424_message(mut t))
+            } else {
+                .Rfc3164(draw_rfc3164_message(mut t))
+            }
+            let payload_res: Result<Vec<u8>, Error> = try { .Ok(format_bytes(msg)?) } catch { e => .Err(e) }
+            match payload_res {
+                .Ok(payload) => {
+                    let pv = payload.view_of()
+                    let has_cr_or_lf = pv.find_byte(0, pv.len(), '\n') < pv.len()
+                        || pv.find_byte(0, pv.len(), '\r') < pv.len()
+                    let use_lf = !has_cr_or_lf && t.pick(2) == 0
+                    let frame_res: Result<(), Error> = try {
+                        if use_lf {
+                            encode_non_transparent_into(payload, .Lf, mut wire)?
+                        } else {
+                            encode_octet_counted_into(payload, mut wire)?
+                        }
+                        .Ok(())
+                    } catch {
+                        e => .Err(e)
+                    }
+                    if frame_res.is_ok() {
+                        expected.push(move msg)
+                    } else {
+                        enc_ok = false
+                    }
+                }
+                .Err(_) => enc_ok = false
+            }
+        }
+
+        if !enc_ok {
+            false
+        } else {
+            let dec = FrameDecoder.new(.Auto(.Lf))
+            let raw = wire.view_of()
+            let got: Vec<Message> = []
+            let off: u64 = 0
+            let failed = false
+            while off < raw.len() {
+                let step = t.uint_span(1, 17)
+                let end = if off + step > raw.len() { raw.len() } else { off + step }
+                dec.feed(raw[off..end])
+                off = end
+                while true {
+                    let res: Result<Option<Message>, Error> = try {
+                        .Ok(dec.next_message(ParseOptions.strict())?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    match res {
+                        .Ok(.Some(m)) => got.push(move m)
+                        .Ok(.None) => break
+                        .Err(_) => {
+                            failed = true
+                            break
+                        }
+                    }
+                }
+                if failed {
+                    break
+                }
+            }
+            !failed && dec.is_empty() && got == expected
+        }
+    }
+}
+
+test "verify: no panic or trap on arbitrary bytes across all syslog parsers and frame decoders" {
+    verify.property(seed: 404, trials: 300) { mut t =>
+        let raw = draw_bytes(mut t, 160)
+        let view = raw.view_of()
+
+        let _p1: Result<Message, Error> = try { .Ok(parse_bytes(view)?) } catch { e => .Err(e) }
+        let _p2: Result<Message, Error> = try { .Ok(parse_bytes_with(view, ParseOptions.lenient())?) } catch { e => .Err(e) }
+        let _p3: Result<Rfc5424Message, Error> = try { .Ok(parse_rfc5424_bytes(view)?) } catch { e => .Err(e) }
+        let _p4: Result<Rfc3164Message, Error> = try { .Ok(parse_rfc3164_bytes(view)?) } catch { e => .Err(e) }
+        let _p5: Result<StructuredData, Error> = try { .Ok(StructuredData.parse_bytes(view)?) } catch { e => .Err(e) }
+        let _p6: Result<Timestamp, Error> = try { .Ok(Timestamp.parse_bytes(view)?) } catch { e => .Err(e) }
+        let _p7: Result<BsdTimestamp, Error> = try { .Ok(BsdTimestamp.parse_bytes(view)?) } catch { e => .Err(e) }
+        let _p8: Result<str, Error> = try { .Ok(unescape_param_value(view, true)?) } catch { e => .Err(e) }
+        let _p9: Result<str, Error> = try { .Ok(unescape_param_value(view, false)?) } catch { e => .Err(e) }
+
+        let d_oct = FrameDecoder.with_options(FramingOptions.default().with_max_frame_len(256))
+        d_oct.feed(view)
+        let _f1: Result<Option<Vec<u8>>, Error> = try { .Ok(d_oct.next_frame()?) } catch { e => .Err(e) }
+        let _f2: Result<Option<Vec<u8>>, Error> = try { .Ok(d_oct.finish_frame()?) } catch { e => .Err(e) }
+
+        let d_lf = FrameDecoder.with_options(
+            FramingOptions.default().with_mode(.NonTransparent(.Lf)).with_max_frame_len(256),
+        )
+        d_lf.feed(view)
+        let _f3: Result<Option<Vec<u8>>, Error> = try { .Ok(d_lf.next_frame()?) } catch { e => .Err(e) }
+
+        let d_auto = FrameDecoder.with_options(
+            FramingOptions.default().with_mode(.Auto(.Lf)).with_max_frame_len(256),
+        )
+        d_auto.feed(view)
+        let _f4: Result<Option<Message>, Error> = try {
+            .Ok(d_auto.next_message(ParseOptions.strict())?)
+        } catch {
+            e => .Err(e)
+        }
+        true
+    }
+}
+
+/// Model-checked abstract state for RFC 6587 octet-counting frame reassembly.
+@derive(Copy, Eq, Hash, Show)
+priv struct FramerState {
+    fed_bytes: u64
+    decoded_frames: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum FramerAction {
+    FeedOne
+    FeedTwo
+    Drain
+    Reset
+}
+
+@derive(Copy)
+priv struct FramerModel {}
+
+priv fn sample_wire_stream() -> Vec<u8> {
+    // Two tiny valid RFC 6587 octet-counted frames: "3 abc" (5 bytes) + "2 xy" (4 bytes) = 9 bytes.
+    std.bytes.of_str("3 abc2 xy")
+}
+
+impl verify.Named<FramerAction> for FramerModel {
+    fn action_name(_m: FramerModel, a: FramerAction) -> str {
+        match a {
+            .FeedOne => "feed_one"
+            .FeedTwo => "feed_two"
+            .Drain => "drain"
+            .Reset => "reset"
+        }
+    }
+}
+
+impl verify.Model<FramerState, FramerAction> for FramerModel {
+    fn init(_m: FramerModel, mut out: Vec<FramerState>) {
+        out.push(FramerState { fed_bytes: 0, decoded_frames: 0 })
+    }
+
+    fn actions(_m: FramerModel, s: FramerState, mut out: Vec<FramerAction>) {
+        if s.fed_bytes < 9 {
+            out.push(.FeedOne)
+            if s.fed_bytes <= 7 {
+                out.push(.FeedTwo)
+            }
+        }
+        out.push(.Drain)
+        if s.fed_bytes > 0 || s.decoded_frames > 0 {
+            out.push(.Reset)
+        }
+    }
+
+    fn step(_m: FramerModel, s: FramerState, a: FramerAction) -> Option<FramerState> {
+        match a {
+            .FeedOne => if s.fed_bytes < 9 {
+                .Some(FramerState { fed_bytes: s.fed_bytes + 1, decoded_frames: s.decoded_frames })
+            } else {
+                .None
+            }
+            .FeedTwo => if s.fed_bytes <= 7 {
+                .Some(FramerState { fed_bytes: s.fed_bytes + 2, decoded_frames: s.decoded_frames })
+            } else {
+                .None
+            }
+            .Drain => {
+                let avail: u64 = if s.fed_bytes >= 9 { 2 } else if s.fed_bytes >= 5 { 1 } else { 0 }
+                .Some(FramerState { fed_bytes: s.fed_bytes, decoded_frames: avail })
+            }
+            .Reset => .Some(FramerState { fed_bytes: 0, decoded_frames: 0 })
+        }
+    }
+
+    fn check(_m: FramerModel, s: FramerState, mut broken: Vec<verify.FailureId>) {
+        let stream = sample_wire_stream()
+        let dec = FrameDecoder.new(.OctetCounting)
+        dec.feed(stream.view_of()[0..s.fed_bytes])
+
+        let count: u64 = 0
+        let first_ok = true
+        let second_ok = true
+        while count < s.decoded_frames {
+            let res: Result<Option<Vec<u8>>, Error> = try { .Ok(dec.next_frame()?) } catch { e => .Err(e) }
+            match res {
+                .Ok(.Some(frame)) => {
+                    if count == 0 && frame != std.bytes.of_str("abc") {
+                        first_ok = false
+                    }
+                    if count == 1 && frame != std.bytes.of_str("xy") {
+                        second_ok = false
+                    }
+                    count += 1
+                }
+                _ => {
+                    broken.push(verify.FailureId.invariant("drain", .Custom("missing_expected_frame")))
+                    break
+                }
+            }
+        }
+
+        if !first_ok || !second_ok {
+            broken.push(verify.FailureId.invariant("payload", .Custom("corrupted_frame_payload")))
+        }
+
+        let consumed: u64 = if s.decoded_frames == 2 { 9 } else if s.decoded_frames == 1 { 5 } else { 0 }
+        let expected_pending = s.fed_bytes - consumed
+        if dec.pending_len() != expected_pending {
+            broken.push(verify.FailureId.invariant("pending", .Custom("pending_len_mismatch")))
+        }
+        if s.fed_bytes == 9 && s.decoded_frames == 2 && !dec.is_empty() {
+            broken.push(verify.FailureId.invariant("eof", .Custom("expected_empty_after_full_drain")))
+        }
+    }
+}
+
+test "verify model: exhaustive state-space exploration proves RFC 6587 FrameDecoder framing invariants" {
+    let sp = verify.spec<FramerModel, FramerState, FramerAction>(FramerModel {})
+    let space = sp.explore(.{ name: "rfc6587_framer", deadlock: true })
+    assert space.states_len() > 0
+}

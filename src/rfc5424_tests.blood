@@ -1,0 +1,210 @@
+/// Unit tests and RFC 5424 §6.5 official test vectors for RFC 5424 parsing and formatting.
+namespace syslog
+
+priv fn make_bom_msg(prefix: str, body: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + 3 + body.len())
+    out.push_str(prefix)
+    out.push_byte(0xEF)
+    out.push_byte(0xBB)
+    out.push_byte(0xBF)
+    out.push_str(body)
+    out.into_vec()
+}
+
+test "RFC 5424 §6.5 Example 1 (no STRUCTURED-DATA, UTF-8 BOM) round-trips byte-for-byte" {
+    let wire = make_bom_msg(
+        "<34>1 2003-10-11T22:14:15.003Z mymachine.example.com su - ID47 - ",
+        "'su root' failed for lonvick on /dev/pts/8",
+    )
+    let msg = parse_rfc5424_bytes(wire)?
+    assert msg.priority == Priority.new(.Auth, .Critical)
+    assert msg.version == 1
+    assert msg.timestamp == .Some(Timestamp.parse("2003-10-11T22:14:15.003Z")?)
+    assert msg.hostname == .Some("mymachine.example.com")
+    assert msg.app_name == .Some("su")
+    assert msg.proc_id.is_none()
+    assert msg.msg_id == .Some("ID47")
+    assert msg.structured_data.is_empty()
+    assert msg.msg == .Utf8 { text: "'su root' failed for lonvick on /dev/pts/8", bom: true }
+    assert msg.format_bytes()? == wire
+}
+
+test "RFC 5424 §6.5 Example 2 (PROCID, microsecond offset, no BOM) round-trips byte-for-byte" {
+    let wire = "<165>1 2003-08-24T05:14:15.000003-07:00 192.0.2.1 myproc 8710 - - %% It's time to make the do-nuts."
+    let msg = parse_rfc5424(wire)?
+    assert msg.priority == Priority.new(.Local4, .Notice)
+    assert msg.version == 1
+    assert msg.timestamp == .Some(Timestamp.parse("2003-08-24T05:14:15.000003-07:00")?)
+    assert msg.hostname == .Some("192.0.2.1")
+    assert msg.app_name == .Some("myproc")
+    assert msg.proc_id == .Some("8710")
+    assert msg.msg_id.is_none()
+    assert msg.structured_data.is_empty()
+    assert msg.msg == .Utf8 { text: "%% It's time to make the do-nuts.", bom: false }
+    assert msg.format()? == wire
+}
+
+test "RFC 5424 §6.5 Example 3 (STRUCTURED-DATA + BOM MSG) round-trips byte-for-byte" {
+    let wire = make_bom_msg(
+        "<165>1 2003-10-11T22:14:15.003Z mymachine.example.com evntslog - ID47 [exampleSDID@32473 iut=\"3\" eventSource=\"Application\" eventID=\"1011\"] ",
+        "An application event log entry...",
+    )
+    let msg = parse_rfc5424_bytes(wire)?
+    assert msg.priority.code() == 165
+    assert msg.app_name == .Some("evntslog")
+    assert msg.msg_id == .Some("ID47")
+    assert msg.structured_data.len() == 1
+    assert msg.structured_data.param_view("exampleSDID@32473", "iut") == .Some("3")
+    assert msg.structured_data.param_view("exampleSDID@32473", "eventSource") == .Some("Application")
+    assert msg.structured_data.param_view("exampleSDID@32473", "eventID") == .Some("1011")
+    assert msg.msg == .Utf8 { text: "An application event log entry...", bom: true }
+    assert msg.format_bytes()? == wire
+}
+
+test "RFC 5424 §6.5 Example 4 (STRUCTURED-DATA only, no MSG) round-trips byte-for-byte" {
+    let wire = "<165>1 2003-10-11T22:14:15.003Z mymachine.example.com evntslog - ID47 [exampleSDID@32473 iut=\"3\" eventSource=\"Application\" eventID=\"1011\"][examplePriority@32473 class=\"high\"]"
+    let msg = parse_rfc5424(wire)?
+    assert msg.structured_data.len() == 2
+    assert msg.structured_data.param_view("examplePriority@32473", "class") == .Some("high")
+    assert msg.msg.is_none()
+    assert msg.format()? == wire
+}
+
+test "RFC 5424 all-NILVALUE minimal message and empty MSG distinctions" {
+    let minimal = "<0>1 - - - - - -"
+    let m0 = parse_rfc5424(minimal)?
+    assert m0.priority == Priority.new(.Kern, .Emergency)
+    assert m0.timestamp.is_none()
+    assert m0.hostname.is_none()
+    assert m0.app_name.is_none()
+    assert m0.proc_id.is_none()
+    assert m0.msg_id.is_none()
+    assert m0.structured_data.is_empty()
+    assert m0.msg == .None
+    assert m0.format()? == minimal
+
+    // Trailing space denotes present but empty MSG.
+    let m_empty_msg = parse_rfc5424("<0>1 - - - - - - ")?
+    assert m_empty_msg.msg == .Utf8 { text: "", bom: false }
+    assert m_empty_msg.format()? == "<0>1 - - - - - - "
+
+    // BOM-only empty MSG-UTF8.
+    let bom_empty = make_bom_msg("<0>1 - - - - - - ", "")
+    let m_bom_empty = parse_rfc5424_bytes(bom_empty)?
+    assert m_bom_empty.msg == .Utf8 { text: "", bom: true }
+    assert m_bom_empty.format_bytes()? == bom_empty
+}
+
+test "RFC 5424 MSG-ANY raw non-UTF-8 bytes vs invalid UTF-8 after BOM" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("<14>1 - host app - - - ")
+    raw.push_byte(0xFF)
+    raw.push_byte(0x00)
+    raw.push_byte(0xFE)
+    let wire = raw.into_vec()
+
+    let msg = parse_rfc5424_bytes(wire)?
+    assert msg.msg == .Bytes([0xFF, 0x00, 0xFE])
+    assert msg.msg.text_view().is_none()
+    assert msg.msg.to_bytes() == [0xFF, 0x00, 0xFE]
+    assert msg.format_bytes()? == wire
+    // String formatting fails cleanly on non-UTF-8 payload.
+    assert (try msg.format()) is .Err(.InvalidUtf8 { .. })
+
+    // BOM followed by invalid UTF-8 violates MSG-UTF8 (RFC 5424 §6.4).
+    let bad_bom = std.bytes.Bytes.new()
+    bad_bom.push_str("<14>1 - host app - - - ")
+    bad_bom.push_byte(0xEF)
+    bad_bom.push_byte(0xBB)
+    bad_bom.push_byte(0xBF)
+    bad_bom.push_byte(0xFF)
+    assert (try parse_rfc5424_bytes(bad_bom)) is .Err(.InvalidUtf8 { .. })
+
+    // MSG-ANY Bytes cannot start with UTF-8 BOM.
+    let bad_msg = Rfc5424Message.new(Priority.from_u8(14)?)
+        .with_msg_bytes([0xEF, 0xBB, 0xBF, 0xFF])
+    assert (try bad_msg.validate()) is .Err(.InvalidField { field: "msg", .. })
+}
+
+test "RFC 5424 §6.3.5 Example 3 in a full message treats second space-separated block as MSG" {
+    let wire = "<165>1 - host app - - [exampleSDID@32473 iut=\"3\"] [examplePriority@32473 class=\"high\"]"
+    let msg = parse_rfc5424(wire)?
+    assert msg.structured_data.len() == 1
+    assert msg.structured_data.contains("exampleSDID@32473")
+    assert msg.msg == .Utf8 { text: "[examplePriority@32473 class=\"high\"]", bom: false }
+}
+
+test "RFC 5424 header field length ceilings, NILVALUE safety, and version checks" {
+    let host255 = repeat_char('h', 255)
+    let app48 = repeat_char('a', 48)
+    let proc128 = repeat_char('p', 128)
+    let mid32 = repeat_char('m', 32)
+
+    let max_msg = Rfc5424Message.new(Priority.from_u8(14)?)
+        .with_hostname(host255)
+        .with_app_name(app48)
+        .with_proc_id(proc128)
+        .with_msg_id(mid32)
+    let wire = max_msg.format()?
+    assert parse_rfc5424(wire)? == max_msg
+
+    // One byte over each RFC 5424 limit fails both validate and parse.
+    assert (try Rfc5424Message.new(Priority.from_u8(14)?).with_hostname(repeat_char('h', 256)).validate()) is .Err(.InvalidField { field: "hostname", .. })
+    assert (try Rfc5424Message.new(Priority.from_u8(14)?).with_app_name(repeat_char('a', 49)).validate()) is .Err(.InvalidField { field: "app_name", .. })
+    assert (try Rfc5424Message.new(Priority.from_u8(14)?).with_proc_id(repeat_char('p', 129)).validate()) is .Err(.InvalidField { field: "proc_id", .. })
+    assert (try Rfc5424Message.new(Priority.from_u8(14)?).with_msg_id(repeat_char('m', 33)).validate()) is .Err(.InvalidField { field: "msg_id", .. })
+
+    // Explicit `"-"` in an optional field is rejected so wire NILVALUE cannot alias a real value.
+    assert (try Rfc5424Message.new(Priority.from_u8(14)?).with_hostname("-").validate()) is .Err(.InvalidField { field: "hostname", .. })
+
+    // Version checks.
+    assert (try parse_rfc5424("<14>0 - - - - - -")) is .Err(.InvalidVersion { .. })
+    assert (try parse_rfc5424("<14>01 - - - - - -")) is .Err(.InvalidVersion { .. })
+    assert (try parse_rfc5424("<14>2 - - - - - -")) is .Err(.InvalidVersion { .. })
+    assert (try parse_rfc5424("<14>1000 - - - - - -")) is .Err(.InvalidVersion { .. })
+    let v2 = parse_rfc5424_with("<14>2 - - - - - -", ParseOptions { allow_any_version: true, ..ParseOptions.strict() })?
+    assert v2.version == 2
+
+    // Truncated after `-` timestamp returns Truncated.
+    assert (try parse_rfc5424("<14>1 -")) is .Err(.Truncated { .. })
+}
+
+test "RFC 5424 FormatOptions force_utf8_bom, max_len rollback, trim_trailing_newline, and to_rfc3164" {
+    let msg = Rfc5424Message.new(Priority.new(.Daemon, .Info))
+        .with_timestamp(Timestamp.utc(2026, 5, 4, 3, 2, 1)?)
+        .with_hostname("srv1")
+        .with_app_name("worker")
+        .with_proc_id("42")
+        .with_msg("ready")
+
+    let forced = format_rfc5424_bytes_with(msg, FormatOptions { force_utf8_bom: true, ..FormatOptions.default() })?
+    let parsed_forced = parse_rfc5424_bytes(forced)?
+    assert parsed_forced.msg.has_bom()
+
+    // Rollback on format_rfc5424_into when max_len is exceeded.
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("PREFIX:")
+    assert (try format_rfc5424_into(msg, FormatOptions { max_len: 10, ..FormatOptions.default() }, mut buf)) is .Err(.MessageTooLong { .. })
+    assert buf.to_str()? == "PREFIX:"
+
+    // trim_trailing_newline handles both LF and CRLF.
+    let with_crlf = "<14>1 - - - - - - hi\r\n"
+    let trimmed = parse_rfc5424_with(with_crlf, ParseOptions { trim_trailing_newline: true, ..ParseOptions.strict() })?
+    assert trimmed.msg == .Utf8 { text: "hi", bom: false }
+
+    // Conversion to RFC 3164.
+    let bsd = msg.to_rfc3164()?
+    assert bsd.format()? == "<30>May  4 03:02:01 srv1 worker[42]: ready"
+
+    // App name > 32 bytes fails RFC 3164 conversion cleanly.
+    let long_app = Rfc5424Message.new(Priority.from_u8(14)?).with_app_name(repeat_char('x', 40))
+    assert (try long_app.to_rfc3164()) is .Err(.InvalidField { field: "tag", .. })
+}
+
+priv fn repeat_char(ch: u8, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _i in 0..n {
+        out.push_byte(ch)
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}

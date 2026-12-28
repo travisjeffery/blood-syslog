@@ -1,0 +1,12 @@
+/// `syslog`: pure-Blood, zero-unsafe, capability-free (`caps: []`) Sans-I/O syslog codec
+/// covering RFC 5424, RFC 3164 (BSD), RFC 5424 structured data, and RFC 6587 stream framing.
+Package {
+    name: "syslog"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    test_deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+}

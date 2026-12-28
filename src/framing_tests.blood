@@ -1,0 +1,161 @@
+/// Unit tests for RFC 6587 Sans-I/O TCP/TLS syslog stream framing.
+namespace syslog
+
+test "RFC 6587 §3.4.1 octet-counting encodes and decodes single and multi-message streams" {
+    let msg1 = "<34>1 2003-10-11T22:14:15.003Z mymachine.example.com su - ID47 - line1\nline2"
+    let msg2 = "<165>1 2003-08-24T05:14:15.000003-07:00 192.0.2.1 myproc 8710 - - ok"
+
+    let f1 = encode_octet_counted(msg1)?
+    let f2 = encode_octet_counted(msg2)?
+    assert std.text.from_utf8_slice(f1)? == "${msg1.len()} $msg1"
+
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(f1)
+    stream.push_bytes(f2)
+
+    // Feed 1 byte at a time to exercise every header/body chunk boundary.
+    let dec = FrameDecoder.new(.OctetCounting)
+    let raw = stream.view_of()
+    let got: Vec<Vec<u8>> = []
+    for i in 0..raw.len() {
+        dec.feed(raw[i..i + 1])
+        while dec.next_frame()? is .Some(frame) {
+            got.push(move frame)
+        }
+    }
+    assert got.len() == 2
+    assert got[0] == std.bytes.of_str(msg1)
+    assert got[1] == std.bytes.of_str(msg2)
+    assert dec.is_empty()
+    assert dec.finish_frame()?.is_none()
+}
+
+test "RFC 6587 §3.4.1 octet-counting rejects invalid lengths, leading zeros, overflow, and EOF truncation" {
+    // Empty payload cannot be octet-counted.
+    assert (try encode_octet_counted([])) is .Err(.InvalidFrame { .. })
+
+    let dec0 = FrameDecoder.new(.OctetCounting)
+    dec0.feed("0 ")
+    assert (try dec0.next_frame()) is .Err(.InvalidFrame { at: 0, .. })
+
+    let dec_lz = FrameDecoder.new(.OctetCounting)
+    dec_lz.feed("05 hello")
+    assert (try dec_lz.next_frame()) is .Err(.InvalidFrame { at: 0, .. })
+
+    let dec_bad_sep = FrameDecoder.new(.OctetCounting)
+    dec_bad_sep.feed("5xhello")
+    assert (try dec_bad_sep.next_frame()) is .Err(.InvalidFrame { at: 1, .. })
+
+    // Overflowing length fails immediately without waiting for body bytes:
+    // with max_frame_len: 0 (unlimited) it triggers u64 overflow (`InvalidFrame`),
+    // and with the default cap it fails even earlier with `MessageTooLong`.
+    let dec_ovf = FrameDecoder.with_options(FramingOptions.default().with_max_frame_len(0))
+    dec_ovf.feed("99999999999999999999 ")
+    assert (try dec_ovf.next_frame()) is .Err(.InvalidFrame { .. })
+
+    let dec_ovf_capped = FrameDecoder.new(.OctetCounting)
+    dec_ovf_capped.feed("99999999999999999999 ")
+    assert (try dec_ovf_capped.next_frame()) is .Err(.MessageTooLong { .. })
+
+    // max_frame_len fails immediately on the length header alone.
+    let dec_cap = FrameDecoder.with_options(FramingOptions.default().with_max_frame_len(32))
+    dec_cap.feed("33 ")
+    assert (try dec_cap.next_frame()) is .Err(.MessageTooLong { len: 33, max: 32 })
+
+    // Truncated frame at EOF fails finish_frame.
+    let dec_eof = FrameDecoder.new(.OctetCounting)
+    dec_eof.feed("10 hello")
+    assert dec_eof.next_frame()?.is_none()
+    assert (try dec_eof.finish_frame()) is .Err(.Truncated { .. })
+}
+
+test "RFC 6587 §3.4.2 non-transparent framing handles LF, CRLF, NUL, and prevents frame injection" {
+    let a = "<13>Oct 11 22:14:15 host app: one"
+    let b = "<13>Oct 11 22:14:15 host app: two"
+
+    // LF framing (also strips CR before LF by default).
+    let lf_dec = FrameDecoder.new(.NonTransparent(.Lf))
+    lf_dec.feed(encode_non_transparent(a, .Lf)?)
+    lf_dec.feed(encode_non_transparent(b, .CrLf)?)
+    assert lf_dec.next_frame()? == .Some(std.bytes.of_str(a))
+    assert lf_dec.next_frame()? == .Some(std.bytes.of_str(b))
+    assert lf_dec.next_frame()?.is_none()
+
+    // With strip_cr_on_lf: false, CR is preserved.
+    let raw_lf = FrameDecoder.with_options(FramingOptions {
+        mode: .NonTransparent(.Lf)
+        max_frame_len: DEFAULT_MAX_FRAME_LEN
+        strip_cr_on_lf: false
+        require_trailing_delimiter: false
+    })
+    raw_lf.feed("abc\r\n")
+    assert raw_lf.next_frame()? == .Some(std.bytes.of_str("abc\r"))
+
+    // Strict CRLF rejects bare LF.
+    let crlf_dec = FrameDecoder.new(.NonTransparent(.CrLf))
+    crlf_dec.feed(encode_non_transparent(a, .CrLf)?)
+    assert crlf_dec.next_frame()? == .Some(std.bytes.of_str(a))
+    crlf_dec.feed("bare-lf\n")
+    assert (try crlf_dec.next_frame()) is .Err(.InvalidFrame { .. })
+
+    // NUL framing preserves embedded newlines cleanly.
+    let nul_dec = FrameDecoder.new(.NonTransparent(.Nul))
+    nul_dec.feed(encode_non_transparent("line1\nline2", .Nul)?)
+    assert nul_dec.next_frame()? == .Some(std.bytes.of_str("line1\nline2"))
+
+    // Frame injection checks on encode_non_transparent.
+    assert (try encode_non_transparent([], .Lf)) is .Err(.InvalidFrame { .. })
+    assert (try encode_non_transparent("a\nb", .Lf)) is .Err(.InvalidFrame { at: 1, .. })
+    assert (try encode_non_transparent("a\rb", .CrLf)) is .Err(.InvalidFrame { at: 1, .. })
+    assert (try encode_non_transparent("a\nb", .CrLf)) is .Err(.InvalidFrame { at: 1, .. })
+    assert (try encode_non_transparent([65, 0, 66], .Nul)) is .Err(.InvalidFrame { at: 1, .. })
+
+    // EOF flush behavior with and without require_trailing_delimiter.
+    let eof_ok = FrameDecoder.new(.NonTransparent(.Lf))
+    eof_ok.feed(a)
+    assert eof_ok.next_frame()?.is_none()
+    assert eof_ok.finish_frame()? == .Some(std.bytes.of_str(a))
+    assert eof_ok.is_empty()
+
+    let eof_strict = FrameDecoder.with_options(FramingOptions {
+        mode: .NonTransparent(.Lf)
+        max_frame_len: DEFAULT_MAX_FRAME_LEN
+        strip_cr_on_lf: true
+        require_trailing_delimiter: true
+    })
+    eof_strict.feed(a)
+    assert (try eof_strict.finish_frame()) is .Err(.Truncated { .. })
+
+    // Unbounded non-transparent line without delimiter triggers max_frame_len before OOM.
+    let cap_lf = FrameDecoder.with_options(
+        FramingOptions.default().with_mode(.NonTransparent(.Lf)).with_max_frame_len(8),
+    )
+    cap_lf.feed("1234567890")
+    assert (try cap_lf.next_frame()) is .Err(.MessageTooLong { .. })
+}
+
+test "RFC 6587 Auto mode handles mixed octet-counted and LF frames and recovers after bad message payload" {
+    let m1 = parse("<165>1 2003-10-11T22:14:15.003Z host app - ID1 [k@1 a=\"b\"] one")?
+    let m2 = parse("<34>Oct 11 22:14:15 host su: two")?
+
+    let stream = std.bytes.Bytes.new()
+    encode_message_frame_into(m1, .OctetCounting, FormatOptions.default(), mut stream)?
+    encode_octet_counted_into("<bad>not valid syslog", mut stream)?
+    encode_message_frame_into(m2, .NonTransparent(.Lf), FormatOptions.default(), mut stream)?
+
+    let dec = FrameDecoder.new(.Auto(.Lf))
+    dec.feed(stream)
+
+    assert dec.next_message(ParseOptions.strict())? == .Some(m1)
+    // Bad payload fails parse, but the bad frame was consumed so the next frame decodes cleanly!
+    assert (try dec.next_message(ParseOptions.strict())) is .Err(.InvalidPriority { .. })
+    assert dec.next_message(ParseOptions.strict())? == .Some(m2)
+    assert dec.next_message(ParseOptions.strict())?.is_none()
+    assert dec.finish_message(ParseOptions.strict())?.is_none()
+
+    // Auto mode rejects unexpected leading bytes.
+    dec.feed("garbage")
+    assert (try dec.next_frame()) is .Err(.InvalidFrame { at: 0, .. })
+    dec.clear()
+    assert dec.is_empty()
+}

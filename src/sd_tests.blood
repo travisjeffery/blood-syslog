@@ -1,0 +1,150 @@
+/// Unit tests for RFC 5424 §6.3 and §7 Structured Data parsing, escaping, and IANA elements.
+namespace syslog
+
+test "RFC 5424 §6.3.5 structured data examples (valid and invalid)" {
+    // Nilvalue `-`
+    let nil_sd = StructuredData.parse("-")?
+    assert nil_sd.is_empty()
+    assert nil_sd.format()? == "-"
+
+    // Example 1: single SD-ELEMENT
+    let ex1 = "[exampleSDID@32473 iut=\"3\" eventSource=\"Application\" eventID=\"1011\"]"
+    let sd1 = StructuredData.parse(ex1)?
+    assert sd1.len() == 1
+    assert sd1.contains("exampleSDID@32473")
+    assert sd1.param_view("exampleSDID@32473", "iut") == .Some("3")
+    assert sd1.param_view("exampleSDID@32473", "eventSource") == .Some("Application")
+    assert sd1.param_view("exampleSDID@32473", "eventID") == .Some("1011")
+    assert sd1.format()? == ex1
+
+    // Example 2: two adjacent SD-ELEMENTs (no space between `]` and `[`)
+    let ex2 = "[exampleSDID@32473 iut=\"3\" eventSource=\"Application\" eventID=\"1011\"][examplePriority@32473 class=\"high\"]"
+    let sd2 = StructuredData.parse(ex2)?
+    assert sd2.len() == 2
+    assert sd2.param_view("examplePriority@32473", "class") == .Some("high")
+    assert sd2.format()? == ex2
+
+    // Example 3 (invalid as standalone SD): space between two elements leaves trailing bytes.
+    let ex3 = "[exampleSDID@32473 iut=\"3\"] [examplePriority@32473 class=\"high\"]"
+    assert (try StructuredData.parse(ex3)) is .Err(.TrailingBytes { .. })
+
+    // Example 4 (invalid): space immediately after `[`
+    let ex4 = "[ exampleSDID@32473 iut=\"3\"]"
+    assert (try StructuredData.parse(ex4)) is .Err(.InvalidStructuredData { .. })
+
+    // Invalid: space immediately before `]`
+    assert (try StructuredData.parse("[exampleSDID@32473 iut=\"3\" ]")) is .Err(.InvalidStructuredData { .. })
+
+    // Valid: SD-ELEMENT with zero parameters (`*(SP SD-PARAM)`)
+    let empty_elem = StructuredData.parse("[emptySDID@32473]")?
+    assert empty_elem.len() == 1
+    assert empty_elem.elements[0].id == "emptySDID@32473"
+    assert empty_elem.elements[0].params.is_empty()
+    assert empty_elem.format()? == "[emptySDID@32473]"
+}
+
+test "RFC 5424 §6.3.3 PARAM-VALUE escaping, unescaping, UTF-8, and invalid escapes" {
+    let raw_val = "quote=\" slash=\\ bracket=] utf8=café 🚀"
+    let escaped = escape_param_value(raw_val)
+    assert escaped == "quote=\\\" slash=\\\\ bracket=\\] utf8=café 🚀"
+    assert unescape_param_value(escaped, true)? == raw_val
+
+    let elem = SdElement.new("test@32473")
+        .with_param("empty", "")
+        .with_param("special", raw_val)
+        .with_param("trailing_slash", "abc\\")
+    let wire = elem.format()?
+    let parsed = StructuredData.parse(wire)?
+    assert parsed.elements.len() == 1
+    assert parsed.elements[0] == elem
+
+    // RFC 5424 §6.3.3: backslash followed by anything other than `"`, `\`, `]` is kept verbatim.
+    let sd_inv = StructuredData.parse("[id@1 msg=\"line1\\nline2\\t\\a\"]")?
+    assert sd_inv.param_view("id@1", "msg") == .Some("line1\\nline2\\t\\a")
+
+    // Unescaped `]` inside PARAM-VALUE fails in strict mode, accepted in lenient mode.
+    let bad_bracket = "[id@1 k=\"a]b\"]"
+    assert (try StructuredData.parse(bad_bracket)) is .Err(.InvalidStructuredData { .. })
+    let pos: u64 = 0
+    let lenient_sd = parse_structured_data_at(bad_bracket, mut pos, false, true)?
+    assert lenient_sd.param_view("id@1", "k") == .Some("a]b")
+
+    // Invalid UTF-8 in PARAM-VALUE fails with InvalidUtf8.
+    let bad_utf8: Vec<u8> = [
+        '[', 'i', 'd', ' ', 'k', '=', '"', 0xFF, 0xFE, '"', ']',
+    ]
+    assert (try StructuredData.parse_bytes(bad_utf8)) is .Err(.InvalidUtf8 { .. })
+}
+
+test "SD-NAME validation, duplicate SD-ID enforcement, and enterprise ID helpers" {
+    // 32-byte SD-NAME is valid; 33-byte fails.
+    let name32 = "abcdefghijklmnopqrstuvwxyz012345"
+    let name33 = "abcdefghijklmnopqrstuvwxyz0123456"
+    validate_sd_name(name32, 0)?
+    assert (try validate_sd_name(name33, 0)) is .Err(.InvalidStructuredData { .. })
+    assert (try validate_sd_name("", 0)) is .Err(.InvalidStructuredData { .. })
+    assert (try validate_sd_name("bad=id", 0)) is .Err(.InvalidStructuredData { .. })
+    assert (try validate_sd_name("bad id", 0)) is .Err(.InvalidStructuredData { .. })
+    assert (try validate_sd_name("bad]id", 0)) is .Err(.InvalidStructuredData { .. })
+    assert (try validate_sd_name("bad\"id", 0)) is .Err(.InvalidStructuredData { .. })
+    assert (try validate_sd_name("bad\x1fid", 0)) is .Err(.InvalidStructuredData { .. })
+    assert (try validate_sd_name("bad\x7fid", 0)) is .Err(.InvalidStructuredData { .. })
+
+    // Duplicate SD-ID fails in strict parse and StructuredData.validate (RFC 5424 §6.3.2).
+    let dup = "[dup@1 a=\"1\"][dup@1 b=\"2\"]"
+    assert (try StructuredData.parse(dup)) is .Err(.InvalidStructuredData { .. })
+    let pos: u64 = 0
+    let dup_ok = parse_structured_data_at(dup, mut pos, true, false)?
+    assert dup_ok.len() == 2
+
+    // IANA vs PEN helpers.
+    let iana = SdElement.new("timeQuality")
+    assert iana.is_iana_id()
+    assert iana.enterprise_id().is_none()
+
+    let vendor = SdElement.new("exampleSDID@32473")
+    assert !vendor.is_iana_id()
+    assert vendor.enterprise_id() == .Some("32473")
+    assert is_valid_enterprise_id("32473")
+    assert is_valid_enterprise_id("32473.1.2")
+    assert !is_valid_enterprise_id("")
+    assert !is_valid_enterprise_id(".32473")
+    assert !is_valid_enterprise_id("32473.")
+    assert !is_valid_enterprise_id("32473..1")
+    assert !is_valid_enterprise_id("32473a")
+}
+
+test "RFC 5424 §7 IANA elements timeQuality, origin, and meta encode and decode cleanly" {
+    let tq = TimeQuality { tz_known: true, sync: .Synced { accuracy_us: .Some(60_000_000) } }
+    let tq_elem = tq.to_sd_element()
+    assert tq_elem.format()? == "[timeQuality tzKnown=\"1\" isSynced=\"1\" syncAccuracy=\"60000000\"]"
+    assert TimeQuality.from_sd_element(tq_elem)? == tq
+
+    let tq_unsynced = TimeQuality { tz_known: false, sync: .Unsynced }
+    let tq_u_elem = sd_time_quality(tq_unsynced)
+    assert tq_u_elem.format()? == "[timeQuality tzKnown=\"0\" isSynced=\"0\"]"
+    assert TimeQuality.from_sd_element(tq_u_elem)? == tq_unsynced
+
+    // RFC 5424 §7.1.3: syncAccuracy forbidden when isSynced="0".
+    let bad_tq = StructuredData.parse("[timeQuality tzKnown=\"1\" isSynced=\"0\" syncAccuracy=\"100\"]")?
+    assert (try TimeQuality.from_sd_element(bad_tq.elements[0])) is .Err(.InvalidStructuredData { .. })
+
+    let orig = Origin {
+        ips: ["192.0.2.1", "2001:db8::1"]
+        enterprise_id: .Some("32473")
+        software: .Some("blood-syslog")
+        sw_version: .Some("0.1.0")
+    }
+    let orig_elem = sd_origin(orig)
+    assert orig_elem.param_values("ip") == ["192.0.2.1", "2001:db8::1"]
+    assert Origin.from_sd_element(orig_elem)? == orig
+
+    let meta = Meta {
+        sequence_id: .Some(4523)
+        sys_up_time: .Some(12_098_000)
+        language: .Some("en-US")
+    }
+    let meta_elem = sd_meta(meta)
+    assert meta_elem.format()? == "[meta sequenceId=\"4523\" sysUpTime=\"12098000\" language=\"en-US\"]"
+    assert Meta.from_sd_element(meta_elem)? == meta
+}

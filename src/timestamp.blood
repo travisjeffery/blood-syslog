@@ -1,0 +1,828 @@
+/// RFC 5424 §6.2.3 (ISO 8601 / RFC 3339 subset) and RFC 3164 §4.1.2 (BSD) timestamps.
+namespace syslog
+
+/// UTC offset for an RFC 5424 timestamp.
+///
+/// Per RFC 5424 §6.2.3 and RFC 3339 §4.3:
+/// - `.Utc` renders as `Z`.
+/// - `.UnknownLocal` renders as `-00:00` (UTC instant, unknown local offset).
+/// - `.Fixed { negative, hours, minutes }` renders as `+HH:MM` or `-HH:MM`.
+@derive(Copy, Eq, Hash, Show)
+pub enum TimeOffset {
+    /// UTC (`Z`).
+    Utc
+    /// UTC with unknown local offset (`-00:00`, RFC 3339 §4.3).
+    UnknownLocal
+    /// Explicit numeric offset (`+HH:MM` or `-HH:MM`, `hours` in `0..=23`, `minutes` in `0..=59`).
+    Fixed { negative: bool, hours: u8, minutes: u8 }
+}
+
+/// RFC 5424 §6.2.3 timestamp (`YYYY-MM-DDTHH:MM:SS[.ffffff](Z|±HH:MM)`).
+///
+/// `frac_digits` (`0..=6`) preserves wire precision (for example `.003` stores
+/// `microsecond: 3000, frac_digits: 3` and `.000003` stores `microsecond: 3, frac_digits: 6`),
+/// enabling lossless RFC 5424 round-tripping. Leap seconds (`:60`) are forbidden by RFC 5424 §6.2.3.1.
+@derive(Copy, Eq, Hash, Show)
+pub struct Timestamp {
+    pub year: u16
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+    pub microsecond: u32 = 0
+    pub frac_digits: u8 = 0
+    pub offset: TimeOffset = .Utc
+}
+
+/// Calendar month for RFC 3164 §4.1.2 BSD timestamps (`Jan`..`Dec`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Month {
+    Jan
+    Feb
+    Mar
+    Apr
+    May
+    Jun
+    Jul
+    Aug
+    Sep
+    Oct
+    Nov
+    Dec
+}
+
+/// RFC 3164 §4.1.2 BSD timestamp (`Mmm dd hh:mm:ss`, carrying no year or UTC offset).
+@derive(Copy, Eq, Hash, Show)
+pub struct BsdTimestamp {
+    pub month: Month
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+}
+
+/// Returns `true` if `year` is a Gregorian leap year.
+pub fn is_leap_year(year: u16) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+/// Returns the number of calendar days in `(year, month)`, or `0` for an invalid month.
+pub fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        4 | 6 | 9 | 11 => 30
+        2 => if is_leap_year(year) { 29 } else { 28 }
+        _ => 0
+    }
+}
+
+/// Constructs a validated [[TimeOffset]] from signed minutes east of UTC (`-1439..=1439`).
+pub fn TimeOffset.from_minutes(minutes: i32) -> TimeOffset fails { Error } {
+    if minutes < -1439 || minutes > 1439 {
+        fail Error.InvalidTimestamp {
+            at: 0
+            detail: "UTC offset $minutes minutes out of range -1439..=1439"
+        }
+    }
+    if minutes == 0 {
+        return .Utc
+    }
+    let negative = minutes < 0
+    let abs_mins: u32 = if negative { (-minutes).to_u32() } else { minutes.to_u32() }
+    let hours = (abs_mins / 60).to_u8()
+    let mins = (abs_mins % 60).to_u8()
+    .Fixed { negative, hours, minutes: mins }
+}
+
+/// Returns the signed offset in minutes east of UTC (`-1439..=1439`).
+pub fn TimeOffset.total_minutes(o: TimeOffset) -> i32 {
+    match o {
+        .Utc | .UnknownLocal => 0
+        .Fixed { negative, hours, minutes } => {
+            let mag: i32 = hours.to_i32() * 60 + minutes.to_i32()
+            if negative { -mag } else { mag }
+        }
+    }
+}
+
+/// Returns `true` when `o` represents a zero offset from UTC (`Z`, `-00:00`, or `+00:00`).
+pub fn TimeOffset.is_utc(o: TimeOffset) -> bool {
+    o.total_minutes() == 0
+}
+
+/// Returns `true` when `o` encodes RFC 3339 `-00:00` (unknown local offset).
+pub fn TimeOffset.is_unknown_local(o: TimeOffset) -> bool {
+    match o {
+        .UnknownLocal => true
+        .Fixed { negative: true, hours: 0, minutes: 0 } => true
+        _ => false
+    }
+}
+
+/// Validates that numeric offset hours are in `0..=23` and minutes in `0..=59`.
+pub fn TimeOffset.validate(o: TimeOffset) fails { Error } {
+    match o {
+        .Utc | .UnknownLocal => ()
+        .Fixed { hours, minutes, .. } => {
+            if hours > 23 {
+                fail Error.InvalidTimestamp {
+                    at: 0
+                    detail: "time offset hour $hours out of range 0..=23"
+                }
+            }
+            if minutes > 59 {
+                fail Error.InvalidTimestamp {
+                    at: 0
+                    detail: "time offset minute $minutes out of range 0..=59"
+                }
+            }
+        }
+    }
+}
+
+/// Appends the RFC 5424 wire representation (`Z`, `-00:00`, or `±HH:MM`) of `o` to `out`.
+pub fn TimeOffset.format_into(o: TimeOffset, mut out: std.bytes.Bytes) fails { Error } {
+    o.validate()?
+    match o {
+        .Utc => out.push_byte('Z')
+        .UnknownLocal => out.push_str("-00:00")
+        .Fixed { negative, hours, minutes } => {
+            out.push_byte(if negative { '-' } else { '+' })
+            push_two_digits(hours, mut out)
+            out.push_byte(':')
+            push_two_digits(minutes, mut out)
+        }
+    }
+}
+
+/// Constructs a validated UTC [[Timestamp]] with whole-second precision.
+pub fn Timestamp.utc(
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+) -> Timestamp fails { Error } {
+    let ts = Timestamp {
+        year
+        month
+        day
+        hour
+        minute
+        second
+        microsecond: 0
+        frac_digits: 0
+        offset: .Utc
+    }
+    ts.validate()?
+    ts
+}
+
+/// Returns a copy of `ts` with millisecond precision (`frac_digits = 3`, `millis` in `0..=999`).
+pub fn Timestamp.with_millis(ts: Timestamp, millis: u32) -> Timestamp fails { Error } {
+    if millis > 999 {
+        fail Error.InvalidTimestamp {
+            at: 0
+            detail: "milliseconds $millis out of range 0..=999"
+        }
+    }
+    Timestamp { microsecond: millis * 1000, frac_digits: 3, ..ts }
+}
+
+/// Returns a copy of `ts` with microsecond precision (`frac_digits = 6`, `micros` in `0..=999_999`).
+pub fn Timestamp.with_micros(ts: Timestamp, micros: u32) -> Timestamp fails { Error } {
+    if micros > 999_999 {
+        fail Error.InvalidTimestamp {
+            at: 0
+            detail: "microseconds $micros out of range 0..=999999"
+        }
+    }
+    Timestamp { microsecond: micros, frac_digits: 6, ..ts }
+}
+
+/// Returns a copy of `ts` with the given UTC `offset`.
+pub fn Timestamp.with_offset(ts: Timestamp, offset: TimeOffset) -> Timestamp fails { Error } {
+    offset.validate()?
+    Timestamp { offset, ..ts }
+}
+
+/// Validates all calendar, time, fractional-second, and offset invariants of `ts`.
+pub fn Timestamp.validate(ts: Timestamp) fails { Error } {
+    if ts.year > 9999 {
+        fail Error.InvalidTimestamp { at: 0, detail: "year ${ts.year} exceeds 9999" }
+    }
+    if ts.month < 1 || ts.month > 12 {
+        fail Error.InvalidTimestamp { at: 0, detail: "month ${ts.month} out of range 1..=12" }
+    }
+    let max_day = days_in_month(ts.year, ts.month)
+    if ts.day < 1 || ts.day > max_day {
+        fail Error.InvalidTimestamp {
+            at: 0
+            detail: "day ${ts.day} out of range 1..=$max_day for ${ts.year}-${ts.month}"
+        }
+    }
+    if ts.hour > 23 {
+        fail Error.InvalidTimestamp { at: 0, detail: "hour ${ts.hour} out of range 0..=23" }
+    }
+    if ts.minute > 59 {
+        fail Error.InvalidTimestamp { at: 0, detail: "minute ${ts.minute} out of range 0..=59" }
+    }
+    if ts.second > 59 {
+        fail Error.InvalidTimestamp {
+            at: 0
+            detail: "second ${ts.second} out of range 0..=59 (RFC 5424 forbids leap seconds)"
+        }
+    }
+    if ts.microsecond > 999_999 {
+        fail Error.InvalidTimestamp {
+            at: 0
+            detail: "microsecond ${ts.microsecond} out of range 0..=999999"
+        }
+    }
+    if ts.frac_digits > 6 {
+        fail Error.InvalidTimestamp {
+            at: 0
+            detail: "fractional digit count ${ts.frac_digits} exceeds RFC 5424 maximum of 6"
+        }
+    }
+    if ts.frac_digits > 0 {
+        let step = pow10_u32(6 - ts.frac_digits)
+        if ts.microsecond % step != 0 {
+            fail Error.InvalidTimestamp {
+                at: 0
+                detail: "microsecond ${ts.microsecond} cannot be represented in ${ts.frac_digits} fractional digits"
+            }
+        }
+    } else if ts.microsecond != 0 {
+        fail Error.InvalidTimestamp {
+            at: 0
+            detail: "non-zero microsecond ${ts.microsecond} requires frac_digits in 1..=6"
+        }
+    }
+    ts.offset.validate()?
+}
+
+/// Parses a strict RFC 5424 §6.2.3 timestamp string.
+pub fn Timestamp.parse(text: str) -> Timestamp fails { Error } {
+    Timestamp.parse_bytes(text)?
+}
+
+/// Parses a strict RFC 5424 §6.2.3 timestamp from bytes.
+pub fn Timestamp.parse_bytes(raw: [u8]) -> Timestamp fails { Error } {
+    let pos: u64 = 0
+    let ts = parse_rfc5424_timestamp_at(raw, mut pos, false)?
+    if pos != raw.len() {
+        fail Error.TrailingBytes { at: pos, remaining: raw.len() - pos }
+    }
+    ts
+}
+
+/// Parses an RFC 5424 timestamp leniently (accepting lowercase `t`/`z` and truncating >6 fractional digits).
+pub fn Timestamp.parse_lenient(text: str) -> Timestamp fails { Error } {
+    let raw: [u8] = text
+    let pos: u64 = 0
+    let ts = parse_rfc5424_timestamp_at(raw, mut pos, true)?
+    if pos != raw.len() {
+        fail Error.TrailingBytes { at: pos, remaining: raw.len() - pos }
+    }
+    ts
+}
+
+/// Appends the RFC 5424 §6.2.3 wire formatting of `ts` to `out`.
+pub fn Timestamp.format_into(ts: Timestamp, mut out: std.bytes.Bytes) fails { Error } {
+    ts.validate()?
+    push_four_digits(ts.year, mut out)
+    out.push_byte('-')
+    push_two_digits(ts.month, mut out)
+    out.push_byte('-')
+    push_two_digits(ts.day, mut out)
+    out.push_byte('T')
+    push_two_digits(ts.hour, mut out)
+    out.push_byte(':')
+    push_two_digits(ts.minute, mut out)
+    out.push_byte(':')
+    push_two_digits(ts.second, mut out)
+    if ts.frac_digits > 0 {
+        out.push_byte('.')
+        let scaled = ts.microsecond / pow10_u32(6 - ts.frac_digits)
+        push_zero_padded(scaled, ts.frac_digits, mut out)
+    }
+    ts.offset.format_into(mut out)?
+}
+
+/// Formats `ts` as an RFC 5424 §6.2.3 timestamp string.
+pub fn Timestamp.format(ts: Timestamp) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(32)
+    ts.format_into(mut out)?
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Converts `ts` to its local wall-clock RFC 3164 [[BsdTimestamp]] (dropping year, subseconds, and offset).
+pub fn Timestamp.to_bsd(ts: Timestamp) -> BsdTimestamp fails { Error } {
+    ts.validate()?
+    let month = Month.from_u8(ts.month)?
+    BsdTimestamp { month, day: ts.day, hour: ts.hour, minute: ts.minute, second: ts.second }
+}
+
+/// Converts `ts` to signed Unix epoch seconds (UTC), accounting for `ts.offset`.
+pub fn Timestamp.to_unix_seconds(ts: Timestamp) -> i64 fails { Error } {
+    ts.validate()?
+    let days = days_from_civil(ts.year.to_i64(), ts.month.to_i64(), ts.day.to_i64())
+    let local_secs: i64 = days * 86400
+        + ts.hour.to_i64() * 3600
+        + ts.minute.to_i64() * 60
+        + ts.second.to_i64()
+    local_secs - ts.offset.total_minutes().to_i64() * 60
+}
+
+/// Converts a month number (`1..=12`) into a [[Month]].
+pub fn Month.from_u8(number: u8) -> Month fails { Error } {
+    match number {
+        1 => .Jan
+        2 => .Feb
+        3 => .Mar
+        4 => .Apr
+        5 => .May
+        6 => .Jun
+        7 => .Jul
+        8 => .Aug
+        9 => .Sep
+        10 => .Oct
+        11 => .Nov
+        12 => .Dec
+        _ => fail Error.InvalidTimestamp {
+            at: 0
+            detail: "month number $number out of range 1..=12"
+        }
+    }
+}
+
+/// Parses an RFC 3164 3-letter English month abbreviation (`"Jan"`..`"Dec"`, exact case).
+pub fn Month.from_name(name: str) -> Month fails { Error } {
+    match name {
+        "Jan" => .Jan
+        "Feb" => .Feb
+        "Mar" => .Mar
+        "Apr" => .Apr
+        "May" => .May
+        "Jun" => .Jun
+        "Jul" => .Jul
+        "Aug" => .Aug
+        "Sep" => .Sep
+        "Oct" => .Oct
+        "Nov" => .Nov
+        "Dec" => .Dec
+        _ => fail Error.InvalidTimestamp {
+            at: 0
+            detail: "invalid RFC 3164 month abbreviation '$name'"
+        }
+    }
+}
+
+/// Returns the 1-based calendar number (`1..=12`) for `m`.
+pub fn Month.number(m: Month) -> u8 {
+    match m {
+        .Jan => 1
+        .Feb => 2
+        .Mar => 3
+        .Apr => 4
+        .May => 5
+        .Jun => 6
+        .Jul => 7
+        .Aug => 8
+        .Sep => 9
+        .Oct => 10
+        .Nov => 11
+        .Dec => 12
+    }
+}
+
+/// Returns the 3-letter RFC 3164 English abbreviation (`"Jan"`..`"Dec"`) for `m`.
+pub fn Month.name(m: Month) -> str {
+    match m {
+        .Jan => "Jan"
+        .Feb => "Feb"
+        .Mar => "Mar"
+        .Apr => "Apr"
+        .May => "May"
+        .Jun => "Jun"
+        .Jul => "Jul"
+        .Aug => "Aug"
+        .Sep => "Sep"
+        .Oct => "Oct"
+        .Nov => "Nov"
+        .Dec => "Dec"
+    }
+}
+
+/// Constructs a validated RFC 3164 [[BsdTimestamp]].
+pub fn BsdTimestamp.new(
+    month: Month,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+) -> BsdTimestamp fails { Error } {
+    let ts = BsdTimestamp { month, day, hour, minute, second }
+    ts.validate()?
+    ts
+}
+
+/// Validates calendar and time bounds of `ts` (allowing Feb 29 since BSD timestamps omit the year).
+pub fn BsdTimestamp.validate(ts: BsdTimestamp) fails { Error } {
+    // Use leap year 2000 so Feb 29 is allowed without knowing the year.
+    let max_day = days_in_month(2000, ts.month.number())
+    if ts.day < 1 || ts.day > max_day {
+        fail Error.InvalidTimestamp {
+            at: 0
+            detail: "BSD day ${ts.day} out of range 1..=$max_day for ${ts.month.name()}"
+        }
+    }
+    if ts.hour > 23 {
+        fail Error.InvalidTimestamp { at: 0, detail: "BSD hour ${ts.hour} out of range 0..=23" }
+    }
+    if ts.minute > 59 {
+        fail Error.InvalidTimestamp { at: 0, detail: "BSD minute ${ts.minute} out of range 0..=59" }
+    }
+    if ts.second > 59 {
+        fail Error.InvalidTimestamp { at: 0, detail: "BSD second ${ts.second} out of range 0..=59" }
+    }
+}
+
+/// Parses a strict RFC 3164 §4.1.2 timestamp (`"Mmm dd hh:mm:ss"`, space-padded single-digit days).
+pub fn BsdTimestamp.parse(text: str) -> BsdTimestamp fails { Error } {
+    BsdTimestamp.parse_bytes(text)?
+}
+
+/// Parses a strict RFC 3164 §4.1.2 timestamp from bytes.
+pub fn BsdTimestamp.parse_bytes(raw: [u8]) -> BsdTimestamp fails { Error } {
+    let pos: u64 = 0
+    let ts = parse_bsd_timestamp_at(raw, mut pos, false)?
+    if pos != raw.len() {
+        fail Error.TrailingBytes { at: pos, remaining: raw.len() - pos }
+    }
+    ts
+}
+
+/// Appends the RFC 3164 §4.1.2 wire representation (`"Mmm dd hh:mm:ss"`) of `ts` to `out`.
+pub fn BsdTimestamp.format_into(ts: BsdTimestamp, mut out: std.bytes.Bytes) fails { Error } {
+    ts.validate()?
+    out.push_str(ts.month.name())
+    out.push_byte(' ')
+    if ts.day < 10 {
+        out.push_byte(' ')
+        out.push_byte('0' + ts.day)
+    } else {
+        push_two_digits(ts.day, mut out)
+    }
+    out.push_byte(' ')
+    push_two_digits(ts.hour, mut out)
+    out.push_byte(':')
+    push_two_digits(ts.minute, mut out)
+    out.push_byte(':')
+    push_two_digits(ts.second, mut out)
+}
+
+/// Formats `ts` as an RFC 3164 §4.1.2 timestamp string (always 15 bytes).
+pub fn BsdTimestamp.format(ts: BsdTimestamp) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(15)
+    ts.format_into(mut out)?
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Promotes `ts` to a full RFC 5424 [[Timestamp]] by supplying `year` and `offset`.
+/// Fails if `ts` is Feb 29 and `year` is not a leap year.
+pub fn BsdTimestamp.with_year(
+    ts: BsdTimestamp,
+    year: u16,
+    offset: TimeOffset,
+) -> Timestamp fails { Error } {
+    let full = Timestamp {
+        year
+        month: ts.month.number()
+        day: ts.day
+        hour: ts.hour
+        minute: ts.minute
+        second: ts.second
+        microsecond: 0
+        frac_digits: 0
+        offset
+    }
+    full.validate()?
+    full
+}
+
+/// Parses an RFC 5424 timestamp starting at `pos` and advances `pos` past the UTC offset.
+priv fn parse_rfc5424_timestamp_at(
+    raw: [u8],
+    mut pos: u64,
+    lenient: bool,
+) -> Timestamp fails { Error } {
+    let start = pos
+    // Minimum valid RFC 5424 timestamp is 20 bytes: YYYY-MM-DDTHH:MM:SSZ
+    if raw.len() - pos < 20 {
+        fail Error.InvalidTimestamp {
+            at: pos
+            detail: "RFC 5424 timestamp is too short"
+        }
+    }
+    let year = parse_exact_digits_u16(raw, mut pos, 4, "year")?
+    expect_byte_ts(raw, mut pos, '-', "expected '-' after year")?
+    let month = parse_exact_digits_u8(raw, mut pos, 2, "month")?
+    expect_byte_ts(raw, mut pos, '-', "expected '-' after month")?
+    let day = parse_exact_digits_u8(raw, mut pos, 2, "day")?
+
+    if pos >= raw.len() {
+        fail Error.Truncated { at: pos, detail: "expected 'T' in timestamp" }
+    }
+    let sep = raw[pos]
+    if sep == 'T' || (lenient && sep == 't') {
+        pos += 1
+    } else {
+        fail Error.InvalidTimestamp {
+            at: pos
+            detail: "expected uppercase 'T' between date and time"
+        }
+    }
+
+    let hour = parse_exact_digits_u8(raw, mut pos, 2, "hour")?
+    expect_byte_ts(raw, mut pos, ':', "expected ':' after hour")?
+    let minute = parse_exact_digits_u8(raw, mut pos, 2, "minute")?
+    expect_byte_ts(raw, mut pos, ':', "expected ':' after minute")?
+    let second = parse_exact_digits_u8(raw, mut pos, 2, "second")?
+
+    let microsecond: u32 = 0
+    let frac_digits: u8 = 0
+    if pos < raw.len() && raw[pos] == '.' {
+        pos += 1
+        let frac_start = pos
+        let count: u64 = 0
+        while pos < raw.len() && is_ascii_digit(raw[pos]) {
+            let d = (raw[pos] - '0').to_u32()
+            if count < 6 {
+                microsecond = microsecond * 10 + d
+                frac_digits += 1
+            } else if !lenient {
+                fail Error.InvalidTimestamp {
+                    at: pos
+                    detail: "fractional seconds exceed RFC 5424 limit of 6 digits"
+                }
+            }
+            count += 1
+            pos += 1
+        }
+        if count == 0 {
+            fail Error.InvalidTimestamp {
+                at: frac_start
+                detail: "missing fractional digits after '.'"
+            }
+        }
+        microsecond = microsecond * pow10_u32(6 - frac_digits)
+    }
+
+    if pos >= raw.len() {
+        fail Error.InvalidTimestamp { at: pos, detail: "missing time offset ('Z' or '±HH:MM')" }
+    }
+    let tz_byte = raw[pos]
+    let offset: TimeOffset = if tz_byte == 'Z' || (lenient && tz_byte == 'z') {
+        pos += 1
+        .Utc
+    } else if tz_byte == '+' || tz_byte == '-' {
+        let negative = tz_byte == '-'
+        pos += 1
+        let off_h = parse_exact_digits_u8(raw, mut pos, 2, "offset hour")?
+        expect_byte_ts(raw, mut pos, ':', "expected ':' in time offset")?
+        let off_m = parse_exact_digits_u8(raw, mut pos, 2, "offset minute")?
+        if off_h > 23 {
+            fail Error.InvalidTimestamp { at: pos, detail: "time offset hour $off_h out of range 0..=23" }
+        }
+        if off_m > 59 {
+            fail Error.InvalidTimestamp { at: pos, detail: "time offset minute $off_m out of range 0..=59" }
+        }
+        if negative && off_h == 0 && off_m == 0 {
+            .UnknownLocal
+        } else {
+            .Fixed { negative, hours: off_h, minutes: off_m }
+        }
+    } else {
+        fail Error.InvalidTimestamp { at: pos, detail: "expected 'Z', '+', or '-' for time offset" }
+    }
+
+    let ts = Timestamp { year, month, day, hour, minute, second, microsecond, frac_digits, offset }
+    // Re-attach error offset on calendar/time range failure.
+    try {
+        ts.validate()?
+        ts
+    } catch {
+        Error.InvalidTimestamp { detail, .. } => fail Error.InvalidTimestamp { at: start, detail }
+        e => fail e
+    }
+}
+
+/// Parses an RFC 3164 BSD timestamp (`Mmm dd hh:mm:ss`) starting at `pos`.
+priv fn parse_bsd_timestamp_at(
+    raw: [u8],
+    mut pos: u64,
+    lenient_day: bool,
+) -> BsdTimestamp fails { Error } {
+    let start = pos
+    if raw.len() - pos < 14 {
+        fail Error.InvalidTimestamp {
+            at: pos
+            detail: "RFC 3164 timestamp is too short"
+        }
+    }
+    let month = parse_month_at(raw, mut pos)?
+    expect_byte_ts(raw, mut pos, ' ', "expected space after month")?
+
+    let day: u8 = if pos < raw.len() && raw[pos] == ' ' {
+        pos += 1
+        if pos >= raw.len() || !is_ascii_digit(raw[pos]) {
+            fail Error.InvalidTimestamp { at: pos, detail: "expected single day digit after space" }
+        }
+        let d = raw[pos] - '0'
+        pos += 1
+        if d == 0 {
+            fail Error.InvalidTimestamp { at: pos - 1, detail: "day cannot be 0" }
+        }
+        d
+    } else if pos < raw.len() && is_ascii_digit(raw[pos]) {
+        let d1 = raw[pos] - '0'
+        pos += 1
+        if pos < raw.len() && is_ascii_digit(raw[pos]) {
+            let d2 = raw[pos] - '0'
+            pos += 1
+            if d1 == 0 && !lenient_day {
+                fail Error.InvalidTimestamp {
+                    at: pos - 2
+                    detail: "RFC 3164 single-digit days must be space-padded, not zero-padded"
+                }
+            }
+            d1 * 10 + d2
+        } else if lenient_day {
+            d1
+        } else {
+            fail Error.InvalidTimestamp {
+                at: pos
+                detail: "RFC 3164 day must be two characters (' d' or 'dd')"
+            }
+        }
+    } else {
+        fail Error.InvalidTimestamp { at: pos, detail: "expected day field in BSD timestamp" }
+    }
+
+    expect_byte_ts(raw, mut pos, ' ', "expected space after day")?
+    let hour = parse_exact_digits_u8(raw, mut pos, 2, "BSD hour")?
+    expect_byte_ts(raw, mut pos, ':', "expected ':' after BSD hour")?
+    let minute = parse_exact_digits_u8(raw, mut pos, 2, "BSD minute")?
+    expect_byte_ts(raw, mut pos, ':', "expected ':' after BSD minute")?
+    let second = parse_exact_digits_u8(raw, mut pos, 2, "BSD second")?
+
+    let ts = BsdTimestamp { month, day, hour, minute, second }
+    try {
+        ts.validate()?
+        ts
+    } catch {
+        Error.InvalidTimestamp { detail, .. } => fail Error.InvalidTimestamp { at: start, detail }
+        e => fail e
+    }
+}
+
+priv fn parse_month_at(raw: [u8], mut pos: u64) -> Month fails { Error } {
+    if raw.len() - pos < 3 {
+        fail Error.InvalidTimestamp { at: pos, detail: "truncated BSD month" }
+    }
+    let b0 = raw[pos]
+    let b1 = raw[pos + 1]
+    let b2 = raw[pos + 2]
+    let month: Option<Month> = if b0 == 'J' && b1 == 'a' && b2 == 'n' {
+        .Some(.Jan)
+    } else if b0 == 'F' && b1 == 'e' && b2 == 'b' {
+        .Some(.Feb)
+    } else if b0 == 'M' && b1 == 'a' && b2 == 'r' {
+        .Some(.Mar)
+    } else if b0 == 'A' && b1 == 'p' && b2 == 'r' {
+        .Some(.Apr)
+    } else if b0 == 'M' && b1 == 'a' && b2 == 'y' {
+        .Some(.May)
+    } else if b0 == 'J' && b1 == 'u' && b2 == 'n' {
+        .Some(.Jun)
+    } else if b0 == 'J' && b1 == 'u' && b2 == 'l' {
+        .Some(.Jul)
+    } else if b0 == 'A' && b1 == 'u' && b2 == 'g' {
+        .Some(.Aug)
+    } else if b0 == 'S' && b1 == 'e' && b2 == 'p' {
+        .Some(.Sep)
+    } else if b0 == 'O' && b1 == 'c' && b2 == 't' {
+        .Some(.Oct)
+    } else if b0 == 'N' && b1 == 'o' && b2 == 'v' {
+        .Some(.Nov)
+    } else if b0 == 'D' && b1 == 'e' && b2 == 'c' {
+        .Some(.Dec)
+    } else {
+        .None
+    }
+    match month {
+        .Some(m) => {
+            pos += 3
+            m
+        }
+        .None => fail Error.InvalidTimestamp {
+            at: pos
+            detail: "expected RFC 3164 month abbreviation ('Jan'..'Dec')"
+        }
+    }
+}
+
+priv fn expect_byte_ts(raw: [u8], mut pos: u64, want: u8, detail: str) fails { Error } {
+    if pos >= raw.len() {
+        fail Error.Truncated { at: pos, detail: detail.clone() }
+    }
+    if raw[pos] != want {
+        fail Error.InvalidTimestamp { at: pos, detail: detail.clone() }
+    }
+    pos += 1
+}
+
+priv fn parse_exact_digits_u16(raw: [u8], mut pos: u64, count: u64, label: str) -> u16 fails { Error } {
+    if raw.len() - pos < count {
+        fail Error.InvalidTimestamp { at: pos, detail: "truncated $label in timestamp" }
+    }
+    let acc: u16 = 0
+    for _i in 0..count {
+        let b = raw[pos]
+        if !is_ascii_digit(b) {
+            fail Error.InvalidTimestamp { at: pos, detail: "non-digit byte in $label" }
+        }
+        acc = acc * 10 + (b - '0').to_u16()
+        pos += 1
+    }
+    acc
+}
+
+priv fn parse_exact_digits_u8(raw: [u8], mut pos: u64, count: u64, label: str) -> u8 fails { Error } {
+    if raw.len() - pos < count {
+        fail Error.InvalidTimestamp { at: pos, detail: "truncated $label in timestamp" }
+    }
+    let acc: u8 = 0
+    for _i in 0..count {
+        let b = raw[pos]
+        if !is_ascii_digit(b) {
+            fail Error.InvalidTimestamp { at: pos, detail: "non-digit byte in $label" }
+        }
+        acc = acc * 10 + (b - '0')
+        pos += 1
+    }
+    acc
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn pow10_u32(exp: u8) -> u32 {
+    match exp {
+        0 => 1
+        1 => 10
+        2 => 100
+        3 => 1_000
+        4 => 10_000
+        5 => 100_000
+        _ => 1_000_000
+    }
+}
+
+priv fn push_two_digits(v: u8, mut out: std.bytes.Bytes) {
+    out.push_byte('0' + v / 10)
+    out.push_byte('0' + v % 10)
+}
+
+priv fn push_four_digits(v: u16, mut out: std.bytes.Bytes) {
+    out.push_byte('0' + (v / 1000).to_u8())
+    out.push_byte('0' + ((v / 100) % 10).to_u8())
+    out.push_byte('0' + ((v / 10) % 10).to_u8())
+    out.push_byte('0' + (v % 10).to_u8())
+}
+
+priv fn push_zero_padded(v: u32, width: u8, mut out: std.bytes.Bytes) {
+    let shift: u8 = width
+    while shift > 0 {
+        shift -= 1
+        let div = pow10_u32(shift)
+        let digit = ((v / div) % 10).to_u8()
+        out.push_byte('0' + digit)
+    }
+}
+
+/// Howard Hinnant's civil-to-days algorithm: days since 1970-01-01 (Gregorian proleptic).
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}

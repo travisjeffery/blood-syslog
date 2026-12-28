@@ -1,0 +1,72 @@
+/// Integration tests for unified `Message`, auto-detection, accessors, and error diagnostics.
+namespace syslog
+
+test "auto-detect parse dispatches RFC 5424 and RFC 3164 accurately and populates accessors" {
+    let wire5424 = "<165>1 2003-10-11T22:14:15.003Z web-1 api 99 REQ1 [trace@32473 id=\"abc\"] handled"
+    let m5424 = parse(wire5424)?
+    assert m5424.is_rfc5424()
+    assert !m5424.is_rfc3164()
+    assert m5424.priority() == Priority.new(.Local4, .Notice)
+    assert m5424.facility() == .Local4
+    assert m5424.severity() == .Notice
+    assert m5424.hostname_view() == .Some("web-1")
+    assert m5424.app_name_view() == .Some("api")
+    assert m5424.proc_id_view() == .Some("99")
+    assert m5424.msg_id_view() == .Some("REQ1")
+    assert m5424.text_view() == .Some("handled")
+    assert m5424.sd_param_view("trace@32473", "id") == .Some("abc")
+    if m5424.sd_elements_view() is .Some(elems) {
+        assert elems.len() == 1
+        assert elems[0].id == "trace@32473"
+    } else {
+        assert false
+    }
+    assert m5424.format()? == wire5424
+    assert format(m5424)? == wire5424
+
+    let wire3164 = "<34>Oct 11 22:14:15 mymachine sshd[777]: login failed"
+    let m3164 = parse(wire3164)?
+    assert m3164.is_rfc3164()
+    assert !m3164.is_rfc5424()
+    assert m3164.facility() == .Auth
+    assert m3164.severity() == .Critical
+    assert m3164.hostname_view() == .Some("mymachine")
+    assert m3164.app_name_view() == .Some("sshd")
+    assert m3164.proc_id_view() == .Some("777")
+    assert m3164.msg_id_view().is_none()
+    assert m3164.text_view() == .Some("login failed")
+    assert m3164.sd_elements_view().is_none()
+    assert m3164.sd_param_view("trace@32473", "id").is_none()
+    assert m3164.format()? == wire3164
+}
+
+test "auto-detect surfaces InvalidVersion on RFC 5424 v2 in strict mode and supports lenient mode" {
+    let v2 = "<14>2 2026-12-28T10:00:00Z host app - - - hello"
+    assert (try parse(v2)) is .Err(.InvalidVersion { .. })
+
+    let parsed = parse_with(v2, ParseOptions.lenient())?
+    assert parsed.is_rfc5424()
+    match parsed {
+        .Rfc5424(m) => assert m.version == 2
+        .Rfc3164(_) => assert false
+    }
+
+    // RFC 3164 Example 4 starts with `<0>1990 ` (4 digits) -> routes to RFC 3164, not RFC 5424.
+    let ex4 = "<0>1990 Oct 22 10:52:01 TZ-6 host msg"
+    assert (try parse(ex4)) is .Err(.InvalidTimestamp { .. })
+    let ex4_lenient = parse_with(ex4, ParseOptions.lenient())?
+    assert ex4_lenient.is_rfc3164()
+}
+
+test "Error.offset returns expected offsets across error variants" {
+    let e1: Result<Message, Error> = try parse("")
+    match e1 {
+        .Err(err) => assert err.offset() == .Some(0)
+        .Ok(_) => assert false
+    }
+    let e2: Result<Message, Error> = try parse_with("<13>Oct 11 22:14:15 host msg", ParseOptions { max_len: 5, ..ParseOptions.strict() })
+    match e2 {
+        .Err(err) => assert err.offset().is_none()
+        .Ok(_) => assert false
+    }
+}

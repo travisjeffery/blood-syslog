@@ -1,0 +1,118 @@
+/// Runnable examples demonstrating `blood-syslog`: RFC 5424, RFC 3164, structured data,
+/// auto-detection, and RFC 6587 Sans-I/O streaming framing.
+namespace syslog_examples
+
+/// Parses an RFC 5424 §6.5 message with structured data and UTF-8 BOM, then inspects fields.
+priv fn demo_rfc5424_parse_and_format() -> str fails { syslog.Error } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("<165>1 2003-10-11T22:14:15.003Z mymachine.example.com evntslog - ID47 [exampleSDID@32473 iut=\"3\" eventSource=\"Application\" eventID=\"1011\"] ")
+    raw.push_byte(0xEF)
+    raw.push_byte(0xBB)
+    raw.push_byte(0xBF)
+    raw.push_str("An application event log entry...")
+
+    let msg = syslog.parse_rfc5424_bytes(raw)?
+    let host = msg.hostname ?? "-"
+    let event_src = msg.structured_data.param_view("exampleSDID@32473", "eventSource") ?? "-"
+    let body = msg.msg.text_view() ?? ""
+    let wire = msg.format_bytes()?
+    let exact = wire == raw.view_of().to_vec()
+    "pri=${msg.priority.code()} host=$host src=$event_src bom=${msg.msg.has_bom()} exact=$exact body=$body"
+}
+
+/// Builds a structured RFC 5424 message with IANA SD-IDs (`timeQuality`, `origin`, `meta`) and
+/// custom escaped parameters, then formats and parses it back.
+priv fn demo_build_structured_message() -> str fails { syslog.Error } {
+    let ts = syslog.Timestamp.utc(2026, 12, 28, 15, 30, 0)?
+        .with_millis(250)?
+        .with_offset(syslog.TimeOffset.Fixed { negative: true, hours: 5, minutes: 0 })?
+
+    let msg = syslog.Rfc5424Message.new(syslog.Priority.new(.Local4, .Notice))
+        .with_timestamp(ts)
+        .with_hostname("edge-01.example.net")
+        .with_app_name("gateway")
+        .with_proc_id("4821")
+        .with_msg_id("AUTH-OK")
+        .with_sd_element(syslog.sd_time_quality(syslog.TimeQuality {
+            tz_known: true
+            sync: .Synced { accuracy_us: .Some(500) }
+        }))
+        .with_sd_element(syslog.sd_origin(syslog.Origin {
+            ips: ["192.0.2.10"]
+            enterprise_id: .Some("32473")
+            software: .Some("gateway")
+            sw_version: .Some("1.4.2")
+        }))
+        .with_sd_element(
+            syslog.SdElement.new("audit@32473")
+                .with_param("actor", "alice")
+                .with_param("note", "path=\"C:\\logs\\app]\"")
+        )
+        .with_msg("session established")
+
+    let wire = msg.format()?
+    let round_trip = syslog.parse_rfc5424(wire)?
+    let note = round_trip.structured_data.param_view("audit@32473", "note") ?? ""
+    "len=${wire.len()} match=${round_trip == msg} note=$note"
+}
+
+/// Parses an RFC 3164 (BSD) message, upgrades it to RFC 5424, and exercises auto-detection.
+priv fn demo_rfc3164_and_autodetect() -> str fails { syslog.Error } {
+    let bsd_line = "<34>Oct 11 22:14:15 mymachine su: 'su root' failed for lonvick on /dev/pts/8"
+    let auto_msg = syslog.parse(bsd_line)?
+    let upgraded = match auto_msg {
+        .Rfc3164(m) => m.to_rfc5424(2026, .Utc)?
+        .Rfc5424(m) => m
+    }
+    let wire5424 = upgraded.format()?
+    "is3164=${auto_msg.is_rfc3164()} fac=${auto_msg.facility().name()} sev=${auto_msg.severity().name()} upgraded=$wire5424"
+}
+
+/// Demonstrates RFC 6587 Sans-I/O framing across octet-counted and LF-delimited frames split
+/// across arbitrary TCP chunks.
+priv fn demo_rfc6587_streaming() -> str fails { syslog.Error } {
+    let m1 = syslog.parse("<165>1 2003-08-24T05:14:15.000003-07:00 192.0.2.1 myproc 8710 - - %% first")?
+    let m2 = syslog.parse("<34>Oct 11 22:14:15 mymachine sshd[99]: second")?
+
+    let stream = std.bytes.Bytes.new()
+    syslog.encode_message_frame_into(m1, .OctetCounting, syslog.FormatOptions.default(), mut stream)?
+    syslog.encode_message_frame_into(m2, .NonTransparent(.Lf), syslog.FormatOptions.default(), mut stream)?
+
+    let dec = syslog.FrameDecoder.new(.Auto(.Lf))
+    let raw = stream.view_of()
+    let decoded: Vec<syslog.Message> = []
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let end = if pos + 7 > raw.len() { raw.len() } else { pos + 7 }
+        dec.feed(raw[pos..end])
+        pos = end
+        while dec.next_message(syslog.ParseOptions.strict())? is .Some(msg) {
+            decoded.push(move msg)
+        }
+    }
+    "decoded=${decoded.len()} pending=${dec.pending_len()} m1_5424=${decoded[0].is_rfc5424()} m2_3164=${decoded[1].is_rfc3164()}"
+}
+
+/// Runs the `blood-syslog` showcase examples and prints results to stdout.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let s1 = demo_rfc5424_parse_and_format()?
+        let s2 = demo_build_structured_message()?
+        let s3 = demo_rfc3164_and_autodetect()?
+        let s4 = demo_rfc6587_streaming()?
+        std.sys.Stdio.write_out("rfc5424: $s1\n")?
+        std.sys.Stdio.write_out("structured: $s2\n")?
+        std.sys.Stdio.write_out("rfc3164: $s3\n")?
+        std.sys.Stdio.write_out("rfc6587: $s4\n")?
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("io error ($path): $kind")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("syslog error: $e")
+            1
+        }
+    }
+}

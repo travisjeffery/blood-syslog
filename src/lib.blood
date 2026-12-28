@@ -1,0 +1,294 @@
+/// `syslog`: pure-Blood, capability-free (`caps: []`) Sans-I/O syslog codec covering
+/// RFC 5424, RFC 3164 (BSD), RFC 5424 structured data, and RFC 6587 stream framing.
+namespace syslog
+
+/// Semantic version of the `syslog` library.
+pub const VERSION: str = "0.1.0"
+
+/// A parsed or constructed syslog message in either RFC 5424 or RFC 3164 format.
+@derive(Eq, Show)
+pub enum Message {
+    Rfc5424(Rfc5424Message)
+    Rfc3164(Rfc3164Message)
+}
+
+/// Returns the message's decoded [[Priority]].
+pub fn Message.priority(m: Message) -> Priority {
+    match m {
+        .Rfc5424(v) => v.priority
+        .Rfc3164(v) => v.priority
+    }
+}
+
+/// Returns the message's [[Facility]].
+pub fn Message.facility(m: Message) -> Facility {
+    m.priority().facility
+}
+
+/// Returns the message's [[Severity]].
+pub fn Message.severity(m: Message) -> Severity {
+    m.priority().severity
+}
+
+/// Returns `true` if `m` is an RFC 5424 message.
+pub fn Message.is_rfc5424(m: Message) -> bool {
+    m is .Rfc5424(_)
+}
+
+/// Returns `true` if `m` is an RFC 3164 (BSD) message.
+pub fn Message.is_rfc3164(m: Message) -> bool {
+    m is .Rfc3164(_)
+}
+
+/// Returns the hostname as a borrowed view, if present.
+pub fn Message.hostname_view(m: Message) -> Option<view str> {
+    match m {
+        .Rfc5424(v) => match v.hostname {
+            .Some(h) => .Some(h)
+            .None => .None
+        }
+        .Rfc3164(v) => match v.hostname {
+            .Some(h) => .Some(h)
+            .None => .None
+        }
+    }
+}
+
+/// Returns the application name (`APP-NAME` in RFC 5424, `TAG` in RFC 3164) as a borrowed view.
+pub fn Message.app_name_view(m: Message) -> Option<view str> {
+    match m {
+        .Rfc5424(v) => match v.app_name {
+            .Some(a) => .Some(a)
+            .None => .None
+        }
+        .Rfc3164(v) => match v.tag {
+            .Some(t) => .Some(t)
+            .None => .None
+        }
+    }
+}
+
+/// Returns the process identifier (`PROCID` in RFC 5424, `tag[proc_id]:` in RFC 3164) as a borrowed view.
+pub fn Message.proc_id_view(m: Message) -> Option<view str> {
+    match m {
+        .Rfc5424(v) => match v.proc_id {
+            .Some(p) => .Some(p)
+            .None => .None
+        }
+        .Rfc3164(v) => match v.proc_id {
+            .Some(p) => .Some(p)
+            .None => .None
+        }
+    }
+}
+
+/// Returns the RFC 5424 `MSGID` as a borrowed view, or `.None` for RFC 3164 messages.
+pub fn Message.msg_id_view(m: Message) -> Option<view str> {
+    match m {
+        .Rfc5424(v) => match v.msg_id {
+            .Some(mid) => .Some(mid)
+            .None => .None
+        }
+        .Rfc3164(_) => .None
+    }
+}
+
+/// Returns the UTF-8 message body as a borrowed view (`MSG` in RFC 5424, `content` in RFC 3164).
+pub fn Message.text_view(m: Message) -> Option<view str> {
+    match m {
+        .Rfc5424(v) => match v.msg {
+            .Utf8 { text, .. } => .Some(text)
+            _ => .None
+        }
+        .Rfc3164(v) => if v.raw_content.is_some() { .None } else { .Some(v.content) }
+    }
+}
+
+/// Returns the RFC 5424 structured data elements as a borrowed slice, or `.None` for RFC 3164 messages.
+pub fn Message.sd_elements_view(m: Message) -> Option<[SdElement]> {
+    match m {
+        .Rfc5424(v) => .Some(v.structured_data.elements.view_of())
+        .Rfc3164(_) => .None
+    }
+}
+
+/// Returns the first structured data parameter value for `(id, param_name)` as a borrowed view,
+/// or `.None` for RFC 3164 messages or missing entries.
+pub fn Message.sd_param_view(m: Message, id: str, param_name: str) -> Option<view str> {
+    match m {
+        .Rfc5424(v) => {
+            for i in 0..v.structured_data.elements.len() {
+                if v.structured_data.elements[i].id == id {
+                    let elem = v.structured_data.elements[i]
+                    for j in 0..elem.params.len() {
+                        if elem.params[j].name == param_name {
+                            return .Some(elem.params[j].value)
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        .Rfc3164(_) => .None
+    }
+}
+
+/// Formats `m` as a syslog wire string using default options.
+pub fn Message.format(m: Message) -> str fails { Error } {
+    format_with(m, FormatOptions.default())?
+}
+
+/// Formats `m` as a syslog wire string using `options`.
+pub fn Message.format_with(m: Message, options: FormatOptions) -> str fails { Error } {
+    format_with(m, options)?
+}
+
+/// Formats `m` as syslog wire bytes using default options.
+pub fn Message.format_bytes(m: Message) -> Vec<u8> fails { Error } {
+    format_bytes_with(m, FormatOptions.default())?
+}
+
+/// Formats `m` as syslog wire bytes using `options`.
+pub fn Message.format_bytes_with(m: Message, options: FormatOptions) -> Vec<u8> fails { Error } {
+    format_bytes_with(m, options)?
+}
+
+/// Appends the syslog wire encoding of `m` to `out` using `options`.
+pub fn Message.format_into(m: Message, options: FormatOptions, mut out: std.bytes.Bytes) fails { Error } {
+    format_into(m, options, mut out)?
+}
+
+/// Auto-detects RFC 5424 vs RFC 3164 and parses `input` strictly.
+pub fn parse(input: str) -> Message fails { Error } {
+    parse_bytes_with(input, ParseOptions.strict())?
+}
+
+/// Auto-detects RFC 5424 vs RFC 3164 and parses `input` with `options`.
+pub fn parse_with(input: str, options: ParseOptions) -> Message fails { Error } {
+    parse_bytes_with(input, options)?
+}
+
+/// Auto-detects RFC 5424 vs RFC 3164 and parses raw wire bytes `input` strictly.
+pub fn parse_bytes(input: [u8]) -> Message fails { Error } {
+    parse_bytes_with(input, ParseOptions.strict())?
+}
+
+/// Auto-detects RFC 5424 vs RFC 3164 and parses raw wire bytes `input` with `options`.
+///
+/// Detection inspects the token immediately after `<PRI>`:
+/// - `<PRI>1 ` (or `<PRI><1..999> ` when `allow_any_version` is enabled, or `<PRI><1..999> (-|YYYY-)`
+///   to surface an accurate [[Error.InvalidVersion]]) dispatches to RFC 5424.
+/// - All other inputs dispatch to RFC 3164.
+pub fn parse_bytes_with(input: [u8], options: ParseOptions) -> Message fails { Error } {
+    let raw = trim_newline_if_enabled(input, options.trim_trailing_newline)
+    if options.max_len > 0 && raw.len() > options.max_len {
+        fail Error.MessageTooLong { len: raw.len(), max: options.max_len }
+    }
+    if raw.is_empty() {
+        fail Error.Truncated { at: 0, detail: "empty syslog message" }
+    }
+
+    if looks_like_rfc5424(raw, options) {
+        .Rfc5424(parse_rfc5424_bytes_with(raw, options)?)
+    } else {
+        .Rfc3164(parse_rfc3164_bytes_with(raw, options)?)
+    }
+}
+
+/// Formats `msg` as a syslog wire string using default options.
+pub fn format(msg: Message) -> str fails { Error } {
+    format_with(msg, FormatOptions.default())?
+}
+
+/// Formats `msg` as a syslog wire string using `options`.
+pub fn format_with(msg: Message, options: FormatOptions) -> str fails { Error } {
+    match msg {
+        .Rfc5424(m) => format_rfc5424_with(m, options)?
+        .Rfc3164(m) => format_rfc3164_with(m, options)?
+    }
+}
+
+/// Formats `msg` as syslog wire bytes using default options.
+pub fn format_bytes(msg: Message) -> Vec<u8> fails { Error } {
+    format_bytes_with(msg, FormatOptions.default())?
+}
+
+/// Formats `msg` as syslog wire bytes using `options`.
+pub fn format_bytes_with(msg: Message, options: FormatOptions) -> Vec<u8> fails { Error } {
+    match msg {
+        .Rfc5424(m) => format_rfc5424_bytes_with(m, options)?
+        .Rfc3164(m) => format_rfc3164_bytes_with(m, options)?
+    }
+}
+
+/// Appends the syslog wire encoding of `msg` onto `out` using `options`.
+pub fn format_into(msg: Message, options: FormatOptions, mut out: std.bytes.Bytes) fails { Error } {
+    match msg {
+        .Rfc5424(m) => format_rfc5424_into(m, options, mut out)?
+        .Rfc3164(m) => format_rfc3164_into(m, options, mut out)?
+    }
+}
+
+priv fn looks_like_rfc5424(raw: [u8], options: ParseOptions) -> bool {
+    let pos: u64 = 0
+    if pos >= raw.len() || raw[pos] != '<' {
+        return false
+    }
+    pos += 1
+    let digit_start = pos
+    let pri_val: u64 = 0
+    let pri_digits: u64 = 0
+    while pos < raw.len() && is_ascii_digit(raw[pos]) && pri_digits < 3 {
+        pri_val = pri_val * 10 + (raw[pos] - '0').to_u64()
+        pri_digits += 1
+        pos += 1
+    }
+    if pri_digits == 0 || pri_val > MAX_PRI.to_u64() {
+        return false
+    }
+    if !options.allow_leading_zero_pri && pri_digits > 1 && raw[digit_start] == '0' {
+        return false
+    }
+    if pos >= raw.len() || raw[pos] != '>' {
+        return false
+    }
+    pos += 1
+    if pos >= raw.len() {
+        return false
+    }
+    if raw[pos] < '1' || raw[pos] > '9' {
+        return false
+    }
+    let ver_start = pos
+    let digits: u64 = 0
+    while pos < raw.len() && is_ascii_digit(raw[pos]) && digits < 3 {
+        digits += 1
+        pos += 1
+    }
+    if pos >= raw.len() || raw[pos] != ' ' {
+        return false
+    }
+    // `<PRI>1 ` is always RFC 5424.
+    if digits == 1 && raw[ver_start] == '1' {
+        return true
+    }
+    if options.allow_any_version {
+        return true
+    }
+    // Even when `allow_any_version` is false, `<PRI><2..999> (-|YYYY-)` clearly attempts RFC 5424,
+    // so routing to the RFC 5424 parser yields a clear InvalidVersion diagnostic.
+    let ts_pos = pos + 1
+    if ts_pos < raw.len() && raw[ts_pos] == '-' && (ts_pos + 1 < raw.len() && raw[ts_pos + 1] == ' ') {
+        return true
+    }
+    if raw.len() - ts_pos >= 5
+        && is_ascii_digit(raw[ts_pos])
+        && is_ascii_digit(raw[ts_pos + 1])
+        && is_ascii_digit(raw[ts_pos + 2])
+        && is_ascii_digit(raw[ts_pos + 3])
+        && raw[ts_pos + 4] == '-'
+    {
+        return true
+    }
+    false
+}

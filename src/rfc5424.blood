@@ -1,0 +1,654 @@
+/// RFC 5424 (The Syslog Protocol) message model, parser, validator, and formatter.
+namespace syslog
+
+/// Maximum byte length of RFC 5424 `HOSTNAME` (`255`).
+pub const MAX_HOSTNAME_LEN: u64 = 255
+
+/// Maximum byte length of RFC 5424 `APP-NAME` (`48`).
+pub const MAX_APP_NAME_LEN: u64 = 48
+
+/// Maximum byte length of RFC 5424 `PROCID` (`128`).
+pub const MAX_PROC_ID_LEN: u64 = 128
+
+/// Maximum byte length of RFC 5424 `MSGID` (`32`).
+pub const MAX_MSG_ID_LEN: u64 = 32
+
+/// Minimum message length every RFC 5424 receiver must support (§6.1).
+pub const RFC5424_MIN_MAX_LEN: u64 = 480
+
+/// Recommended minimum message length for RFC 5424 receivers (§6.1).
+pub const RFC5424_RECOMMENDED_MIN_MAX_LEN: u64 = 2048
+
+/// Options controlling syslog message parsing across RFC 5424 and RFC 3164.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// Maximum input byte length accepted (`0` means unlimited; default `0`).
+    pub max_len: u64 = 0
+    /// Accept leading zeros in `<PRI>` (for example `<007>`). Default `false`.
+    pub allow_leading_zero_pri: bool = false
+    /// Accept RFC 5424 versions other than `1` (`1..=999`). Default `false`.
+    pub allow_any_version: bool = false
+    /// Accept duplicate `SD-ID`s within one RFC 5424 message. Default `false`.
+    pub allow_duplicate_sd_id: bool = false
+    /// Accept unescaped `]` inside RFC 5424 `PARAM-VALUE`s. Default `false`.
+    pub allow_unescaped_sd_bracket: bool = false
+    /// Accept lowercase `t`/`z` and >6 fractional second digits in RFC 5424 timestamps. Default `false`.
+    pub lenient_timestamp: bool = false
+    /// In RFC 3164, treat messages missing a valid `<PRI>` as `<13>` (`user.notice`, §4.3.3). Default `false`.
+    pub allow_missing_pri: bool = false
+    /// In RFC 3164, allow missing timestamp or hostname headers (relay / `/dev/log` style). Default `false`.
+    pub allow_missing_header: bool = false
+    /// In RFC 3164, accept zero-padded (`Jan 05`) or single-space (`Jan 5`) days. Default `false`.
+    pub lenient_bsd_day: bool = false
+    /// In RFC 3164, accept non-UTF-8 bytes in `MSG` (storing them in `raw_content`). Default `false`.
+    pub allow_non_utf8_rfc3164: bool = false
+    /// Strip a single trailing `\n` or `\r\n` before parsing. Default `false`.
+    pub trim_trailing_newline: bool = false
+}
+
+/// Options controlling syslog message formatting.
+@derive(Copy, Eq, Show)
+pub struct FormatOptions {
+    /// Maximum encoded byte length allowed (`0` means unlimited; default `0`).
+    pub max_len: u64 = 0
+    /// In RFC 5424, always emit a UTF-8 BOM (`0xEF 0xBB 0xBF`) before non-empty `Utf8` payloads. Default `false`.
+    pub force_utf8_bom: bool = false
+    /// In RFC 3164, truncate formatted messages at `max_len` (respecting UTF-8 boundaries) instead of failing. Default `false`.
+    pub truncate: bool = false
+}
+
+/// Optional `MSG` payload of an RFC 5424 syslog message (§6.4).
+@derive(Eq, Show)
+pub enum MsgPayload {
+    /// No `MSG` section present (`HEADER SP STRUCTURED-DATA`).
+    None
+    /// UTF-8 text payload; when `bom` is `true`, wire encoding prefixes `0xEF 0xBB 0xBF` (`MSG-UTF8`).
+    Utf8 { text: str, bom: bool = false }
+    /// Arbitrary non-UTF-8 raw bytes (`MSG-ANY`, must not start with UTF-8 BOM).
+    Bytes(Vec<u8>)
+}
+
+/// Parsed or constructed RFC 5424 syslog message.
+@derive(Eq, Show)
+pub struct Rfc5424Message {
+    pub priority: Priority
+    pub version: u16 = 1
+    pub timestamp: Option<Timestamp> = .None
+    pub hostname: Option<str> = .None
+    pub app_name: Option<str> = .None
+    pub proc_id: Option<str> = .None
+    pub msg_id: Option<str> = .None
+    pub structured_data: StructuredData
+    pub msg: MsgPayload = .None
+}
+
+/// Returns strict RFC-compliant parsing options.
+pub fn ParseOptions.strict() -> ParseOptions {
+    ParseOptions {}
+}
+
+/// Returns default parsing options (strict RFC compliance).
+pub fn ParseOptions.default() -> ParseOptions {
+    ParseOptions {}
+}
+
+/// Returns lenient parsing options tolerant of common real-world syslog deviations.
+pub fn ParseOptions.lenient() -> ParseOptions {
+    ParseOptions {
+        max_len: 0
+        allow_leading_zero_pri: true
+        allow_any_version: true
+        allow_duplicate_sd_id: true
+        allow_unescaped_sd_bracket: true
+        lenient_timestamp: true
+        allow_missing_pri: true
+        allow_missing_header: true
+        lenient_bsd_day: true
+        allow_non_utf8_rfc3164: true
+        trim_trailing_newline: true
+    }
+}
+
+/// Returns default formatting options (unbounded length, preserve BOM flag).
+pub fn FormatOptions.default() -> FormatOptions {
+    FormatOptions {}
+}
+
+/// Returns RFC 3164 formatting options enforcing the 1024-byte ceiling (§4.1).
+pub fn FormatOptions.rfc3164_bounded() -> FormatOptions {
+    FormatOptions { max_len: RFC3164_MAX_LEN, force_utf8_bom: false, truncate: false }
+}
+
+/// Returns `true` when `p` represents an absent `MSG` section.
+pub fn MsgPayload.is_none(p: MsgPayload) -> bool {
+    p is .None
+}
+
+/// Returns `true` when `p` is a UTF-8 payload marked with a BOM.
+pub fn MsgPayload.has_bom(p: MsgPayload) -> bool {
+    match p {
+        .Utf8 { bom, .. } => bom
+        _ => false
+    }
+}
+
+/// Returns a borrowed view of the UTF-8 message text, or `.None` if absent or non-UTF-8 bytes.
+pub fn MsgPayload.text_view(p: MsgPayload) -> Option<view str> {
+    match p {
+        .Utf8 { text, .. } => .Some(text)
+        _ => .None
+    }
+}
+
+/// Returns a lossy UTF-8 copy of the payload text (empty string for `.None`).
+pub fn MsgPayload.to_text_lossy(p: MsgPayload) -> str {
+    match p {
+        .None => ""
+        .Utf8 { text, .. } => text.clone()
+        .Bytes(bs) => std.text.from_utf8_lossy(bs)
+    }
+}
+
+/// Returns the raw payload bytes (excluding the optional BOM marker; empty for `.None`).
+pub fn MsgPayload.to_bytes(p: MsgPayload) -> Vec<u8> {
+    match p {
+        .None => []
+        .Utf8 { text, .. } => std.bytes.of_str(text)
+        .Bytes(bs) => bs.clone()
+    }
+}
+
+/// Constructs an empty RFC 5424 version-1 message with `priority` and all optional fields `NILVALUE`.
+pub fn Rfc5424Message.new(priority: Priority) -> Rfc5424Message {
+    Rfc5424Message {
+        priority
+        version: 1
+        timestamp: .None
+        hostname: .None
+        app_name: .None
+        proc_id: .None
+        msg_id: .None
+        structured_data: StructuredData.empty()
+        msg: .None
+    }
+}
+
+/// Sets the RFC 5424 protocol version (`1..=999`).
+pub fn Rfc5424Message.with_version(move m: Rfc5424Message, version: u16) -> Rfc5424Message {
+    Rfc5424Message { version, ..m }
+}
+
+/// Sets the RFC 5424 header timestamp.
+pub fn Rfc5424Message.with_timestamp(move m: Rfc5424Message, timestamp: Timestamp) -> Rfc5424Message {
+    Rfc5424Message { timestamp: .Some(timestamp), ..m }
+}
+
+/// Sets the RFC 5424 `HOSTNAME` header field.
+pub fn Rfc5424Message.with_hostname(move m: Rfc5424Message, hostname: str) -> Rfc5424Message {
+    Rfc5424Message { hostname: .Some(hostname.clone()), ..m }
+}
+
+/// Sets the RFC 5424 `APP-NAME` header field.
+pub fn Rfc5424Message.with_app_name(move m: Rfc5424Message, app_name: str) -> Rfc5424Message {
+    Rfc5424Message { app_name: .Some(app_name.clone()), ..m }
+}
+
+/// Sets the RFC 5424 `PROCID` header field.
+pub fn Rfc5424Message.with_proc_id(move m: Rfc5424Message, proc_id: str) -> Rfc5424Message {
+    Rfc5424Message { proc_id: .Some(proc_id.clone()), ..m }
+}
+
+/// Sets the RFC 5424 `MSGID` header field.
+pub fn Rfc5424Message.with_msg_id(move m: Rfc5424Message, msg_id: str) -> Rfc5424Message {
+    Rfc5424Message { msg_id: .Some(msg_id.clone()), ..m }
+}
+
+/// Appends a single [[SdElement]] to `m.structured_data`.
+pub fn Rfc5424Message.with_sd_element(move m: Rfc5424Message, move elem: SdElement) -> Rfc5424Message {
+    m.structured_data.push(move elem)
+    m
+}
+
+/// Replaces `m.structured_data`.
+pub fn Rfc5424Message.with_structured_data(
+    move m: Rfc5424Message,
+    move structured_data: StructuredData,
+) -> Rfc5424Message {
+    Rfc5424Message { structured_data, ..m }
+}
+
+/// Sets `m.msg` to a UTF-8 text payload without a BOM.
+pub fn Rfc5424Message.with_msg(move m: Rfc5424Message, text: str) -> Rfc5424Message {
+    Rfc5424Message { msg: .Utf8 { text: text.clone(), bom: false }, ..m }
+}
+
+/// Sets `m.msg` to a UTF-8 text payload prefixed with the RFC 5424 §6.4 UTF-8 BOM.
+pub fn Rfc5424Message.with_utf8_bom_msg(move m: Rfc5424Message, text: str) -> Rfc5424Message {
+    Rfc5424Message { msg: .Utf8 { text: text.clone(), bom: true }, ..m }
+}
+
+/// Sets `m.msg` to a raw `MSG-ANY` byte payload.
+pub fn Rfc5424Message.with_msg_bytes(move m: Rfc5424Message, move bytes: Vec<u8>) -> Rfc5424Message {
+    Rfc5424Message { msg: .Bytes(move bytes), ..m }
+}
+
+/// Validates every RFC 5424 header field, timestamp, structured data element, and payload rule.
+pub fn Rfc5424Message.validate(m: Rfc5424Message) fails { Error } {
+    if m.version == 0 || m.version > 999 {
+        fail Error.InvalidVersion {
+            at: 0
+            detail: "RFC 5424 version ${m.version} out of range 1..=999"
+        }
+    }
+    if m.timestamp is .Some(ts) {
+        ts.validate()?
+    }
+    if m.hostname is .Some(h) {
+        validate_rfc5424_field("hostname", h, MAX_HOSTNAME_LEN)?
+    }
+    if m.app_name is .Some(a) {
+        validate_rfc5424_field("app_name", a, MAX_APP_NAME_LEN)?
+    }
+    if m.proc_id is .Some(p) {
+        validate_rfc5424_field("proc_id", p, MAX_PROC_ID_LEN)?
+    }
+    if m.msg_id is .Some(mid) {
+        validate_rfc5424_field("msg_id", mid, MAX_MSG_ID_LEN)?
+    }
+    m.structured_data.validate()?
+    match m.msg {
+        .Bytes(bs) => {
+            if starts_with_utf8_bom(bs) {
+                fail Error.InvalidField {
+                    field: "msg"
+                    at: 0
+                    detail: "MSG-ANY bytes must not start with UTF-8 BOM (0xEF 0xBB 0xBF); use MsgPayload.Utf8 { bom: true }"
+                }
+            }
+        }
+        .Utf8 { text, bom } => {
+            if !bom && starts_with_utf8_bom(text) {
+                fail Error.InvalidField {
+                    field: "msg"
+                    at: 0
+                    detail: "Utf8 payload with bom: false cannot begin with raw UTF-8 BOM bytes"
+                }
+            }
+        }
+        .None => ()
+    }
+}
+
+/// Formats `m` as an RFC 5424 wire string using default options.
+/// Fails with [[Error.InvalidUtf8]] if `m.msg` contains non-UTF-8 raw bytes.
+pub fn Rfc5424Message.format(m: Rfc5424Message) -> str fails { Error } {
+    format_rfc5424_with(m, FormatOptions.default())?
+}
+
+/// Formats `m` as RFC 5424 wire bytes using default options.
+pub fn Rfc5424Message.format_bytes(m: Rfc5424Message) -> Vec<u8> fails { Error } {
+    format_rfc5424_bytes_with(m, FormatOptions.default())?
+}
+
+/// Appends the RFC 5424 wire representation of `m` to `out` using default options.
+pub fn Rfc5424Message.format_into(m: Rfc5424Message, mut out: std.bytes.Bytes) fails { Error } {
+    format_rfc5424_into(m, FormatOptions.default(), mut out)?
+}
+
+/// Converts an RFC 5424 message into an RFC 3164 (BSD) message.
+///
+/// Drops `version`, `msg_id`, and `structured_data`; converts `timestamp` via [[Timestamp.to_bsd]],
+/// maps `app_name` (truncated/validated to 32 bytes if needed) to `tag` and `proc_id` to `proc_id`.
+pub fn Rfc5424Message.to_rfc3164(m: Rfc5424Message) -> Rfc3164Message fails { Error } {
+    m.validate()?
+    let ts: Option<BsdTimestamp> = match m.timestamp {
+        .Some(t) => .Some(t.to_bsd()?)
+        .None => .None
+    }
+    let host: Option<str> = match ts {
+        .Some(_) => match m.hostname {
+            .Some(h) => .Some(h.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+    let tag: Option<str> = match m.app_name {
+        .Some(a) => .Some(a.clone())
+        .None => .None
+    }
+    let proc_id: Option<str> = match tag {
+        .Some(_) => match m.proc_id {
+            .Some(p) => .Some(p.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+    let content: str = m.msg.to_text_lossy()
+    let raw_content: Option<Vec<u8>> = match m.msg {
+        .Bytes(bs) => .Some(bs.clone())
+        _ => .None
+    }
+    let out = Rfc3164Message {
+        priority: m.priority
+        timestamp: ts
+        hostname: host
+        tag
+        proc_id
+        content
+        raw_content
+    }
+    out.validate()?
+    out
+}
+
+/// Parses a strict RFC 5424 syslog message from a UTF-8 string.
+pub fn parse_rfc5424(input: str) -> Rfc5424Message fails { Error } {
+    parse_rfc5424_bytes_with(input, ParseOptions.strict())?
+}
+
+/// Parses an RFC 5424 syslog message from a UTF-8 string with `options`.
+pub fn parse_rfc5424_with(input: str, options: ParseOptions) -> Rfc5424Message fails { Error } {
+    parse_rfc5424_bytes_with(input, options)?
+}
+
+/// Parses a strict RFC 5424 syslog message from raw wire bytes (preserving raw `MSG-ANY` bytes if non-UTF-8).
+pub fn parse_rfc5424_bytes(input: [u8]) -> Rfc5424Message fails { Error } {
+    parse_rfc5424_bytes_with(input, ParseOptions.strict())?
+}
+
+/// Parses an RFC 5424 syslog message from raw wire bytes using `options`.
+pub fn parse_rfc5424_bytes_with(input: [u8], options: ParseOptions) -> Rfc5424Message fails { Error } {
+    let raw = trim_newline_if_enabled(input, options.trim_trailing_newline)
+    if options.max_len > 0 && raw.len() > options.max_len {
+        fail Error.MessageTooLong { len: raw.len(), max: options.max_len }
+    }
+    if raw.is_empty() {
+        fail Error.Truncated { at: 0, detail: "empty RFC 5424 message" }
+    }
+
+    let pos: u64 = 0
+    let priority = parse_pri_at(raw, mut pos, options.allow_leading_zero_pri)?
+
+    // VERSION = NONZERO-DIGIT 0*2DIGIT
+    let ver_start = pos
+    if pos >= raw.len() {
+        fail Error.Truncated { at: pos, detail: "missing RFC 5424 version after PRI" }
+    }
+    if raw[pos] < '1' || raw[pos] > '9' {
+        fail Error.InvalidVersion {
+            at: pos
+            detail: "RFC 5424 version must begin with a non-zero digit ('1'..'9')"
+        }
+    }
+    let version: u16 = 0
+    let ver_digits: u64 = 0
+    while pos < raw.len() && is_ascii_digit(raw[pos]) {
+        if ver_digits >= 3 {
+            fail Error.InvalidVersion {
+                at: pos
+                detail: "RFC 5424 version cannot exceed 3 digits"
+            }
+        }
+        version = version * 10 + (raw[pos] - '0').to_u16()
+        ver_digits += 1
+        pos += 1
+    }
+    if !options.allow_any_version && version != 1 {
+        fail Error.InvalidVersion {
+            at: ver_start
+            detail: "unsupported RFC 5424 version $version (expected 1)"
+        }
+    }
+
+    expect_sp(raw, mut pos, "after VERSION")?
+
+    // TIMESTAMP = NILVALUE / FULL-DATE "T" FULL-TIME
+    let timestamp: Option<Timestamp> = if pos < raw.len() && raw[pos] == '-' && (pos + 1 == raw.len() || raw[pos + 1] == ' ') {
+        pos += 1
+        .None
+    } else {
+        .Some(parse_rfc5424_timestamp_at(raw, mut pos, options.lenient_timestamp)?)
+    }
+
+    expect_sp(raw, mut pos, "after TIMESTAMP")?
+    let hostname = parse_rfc5424_field_at(raw, mut pos, "hostname", MAX_HOSTNAME_LEN)?
+    expect_sp(raw, mut pos, "after HOSTNAME")?
+    let app_name = parse_rfc5424_field_at(raw, mut pos, "app_name", MAX_APP_NAME_LEN)?
+    expect_sp(raw, mut pos, "after APP-NAME")?
+    let proc_id = parse_rfc5424_field_at(raw, mut pos, "proc_id", MAX_PROC_ID_LEN)?
+    expect_sp(raw, mut pos, "after PROCID")?
+    let msg_id = parse_rfc5424_field_at(raw, mut pos, "msg_id", MAX_MSG_ID_LEN)?
+    expect_sp(raw, mut pos, "after MSGID")?
+
+    // STRUCTURED-DATA = NILVALUE / 1*SD-ELEMENT
+    let structured_data = parse_structured_data_at(
+        raw,
+        mut pos,
+        options.allow_duplicate_sd_id,
+        options.allow_unescaped_sd_bracket,
+    )?
+
+    // [SP MSG]
+    let msg: MsgPayload = if pos == raw.len() {
+        .None
+    } else if raw[pos] == ' ' {
+        pos += 1
+        let payload = raw[pos..raw.len()]
+        if starts_with_utf8_bom(payload) {
+            let body = payload[3..payload.len()]
+            let text = try {
+                std.text.from_utf8_slice(body)?
+            } catch {
+                std.Malformed { at } => fail Error.InvalidUtf8 {
+                    at: pos + 3 + at
+                    detail: "RFC 5424 BOM-prefixed MSG is not valid UTF-8"
+                }
+            }
+            .Utf8 { text, bom: true }
+        } else if std.bytes.is_valid_utf8(payload) {
+            let text = std.text.from_utf8_slice(payload) ?? ""
+            .Utf8 { text, bom: false }
+        } else {
+            .Bytes(payload.to_vec())
+        }
+    } else {
+        fail Error.UnexpectedSyntax {
+            at: pos
+            detail: "expected space or end of message after STRUCTURED-DATA"
+        }
+    }
+
+    Rfc5424Message {
+        priority
+        version
+        timestamp
+        hostname
+        app_name
+        proc_id
+        msg_id
+        structured_data
+        msg
+    }
+}
+
+/// Formats `msg` into an RFC 5424 wire string with default options.
+pub fn format_rfc5424(msg: Rfc5424Message) -> str fails { Error } {
+    format_rfc5424_with(msg, FormatOptions.default())?
+}
+
+/// Formats `msg` into an RFC 5424 wire string with `options`.
+pub fn format_rfc5424_with(msg: Rfc5424Message, options: FormatOptions) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(128)
+    format_rfc5424_into(msg, options, mut out)?
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { at } => fail Error.InvalidUtf8 {
+            at
+            detail: "RFC 5424 message contains non-UTF-8 MSG-ANY bytes; use format_rfc5424_bytes"
+        }
+    }
+}
+
+/// Formats `msg` into RFC 5424 wire bytes with default options.
+pub fn format_rfc5424_bytes(msg: Rfc5424Message) -> Vec<u8> fails { Error } {
+    format_rfc5424_bytes_with(msg, FormatOptions.default())?
+}
+
+/// Formats `msg` into RFC 5424 wire bytes with `options`.
+pub fn format_rfc5424_bytes_with(msg: Rfc5424Message, options: FormatOptions) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(128)
+    format_rfc5424_into(msg, options, mut out)?
+    out.into_vec()
+}
+
+/// Appends the RFC 5424 wire encoding of `msg` onto `out` using `options`.
+///
+/// If validation or `options.max_len` fails, `out` is rolled back to its original length.
+pub fn format_rfc5424_into(
+    msg: Rfc5424Message,
+    options: FormatOptions,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    msg.validate()?
+    let start_len = out.len()
+    errdefer out.truncate(start_len)
+
+    msg.priority.format_into(mut out)
+    out.push_u64(msg.version.to_u64())
+    out.push_byte(' ')
+
+    match msg.timestamp {
+        .Some(ts) => ts.format_into(mut out)?
+        .None => out.push_byte('-')
+    }
+    out.push_byte(' ')
+    push_opt_nilvalue(msg.hostname, mut out)
+    out.push_byte(' ')
+    push_opt_nilvalue(msg.app_name, mut out)
+    out.push_byte(' ')
+    push_opt_nilvalue(msg.proc_id, mut out)
+    out.push_byte(' ')
+    push_opt_nilvalue(msg.msg_id, mut out)
+    out.push_byte(' ')
+
+    msg.structured_data.format_into(mut out)?
+
+    match msg.msg {
+        .None => ()
+        .Utf8 { text, bom } => {
+            out.push_byte(' ')
+            if bom || (options.force_utf8_bom && !text.is_empty()) {
+                out.push_byte(0xEF)
+                out.push_byte(0xBB)
+                out.push_byte(0xBF)
+            }
+            out.push_str(text)
+        }
+        .Bytes(bs) => {
+            out.push_byte(' ')
+            out.push_bytes(bs)
+        }
+    }
+
+    let written = out.len() - start_len
+    if options.max_len > 0 && written > options.max_len {
+        fail Error.MessageTooLong { len: written, max: options.max_len }
+    }
+}
+
+priv fn push_opt_nilvalue(field: Option<str>, mut out: std.bytes.Bytes) {
+    match field {
+        .Some(v) => out.push_str(v)
+        .None => out.push_byte('-')
+    }
+}
+
+priv fn expect_sp(raw: [u8], mut pos: u64, context: str) fails { Error } {
+    if pos >= raw.len() {
+        fail Error.Truncated { at: pos, detail: "expected space $context" }
+    }
+    if raw[pos] != ' ' {
+        fail Error.UnexpectedSyntax { at: pos, detail: "expected space $context" }
+    }
+    pos += 1
+}
+
+priv fn parse_rfc5424_field_at(
+    raw: [u8],
+    mut pos: u64,
+    field: str,
+    max_len: u64,
+) -> Option<str> fails { Error } {
+    let start = pos
+    while pos < raw.len() && raw[pos] != ' ' {
+        if !is_print_us_ascii(raw[pos]) {
+            fail Error.InvalidField {
+                field: field.clone()
+                at: pos
+                detail: "non-PRINTUSASCII byte in $field"
+            }
+        }
+        pos += 1
+    }
+    let len = pos - start
+    if len == 0 {
+        fail Error.InvalidField { field: field.clone(), at: start, detail: "empty $field (use '-' for NILVALUE)" }
+    }
+    if len == 1 && raw[start] == '-' {
+        return .None
+    }
+    if len > max_len {
+        fail Error.InvalidField {
+            field: field.clone()
+            at: start
+            detail: "$field length $len exceeds RFC 5424 maximum of $max_len bytes"
+        }
+    }
+    let value = std.text.from_utf8_slice(raw[start..pos]) ?? ""
+    .Some(value)
+}
+
+priv fn validate_rfc5424_field(field: str, value: str, max_len: u64) fails { Error } {
+    let bs: [u8] = value
+    if bs.is_empty() {
+        fail Error.InvalidField { field: field.clone(), at: 0, detail: "$field cannot be empty; use .None for NILVALUE" }
+    }
+    if bs.len() == 1 && bs[0] == '-' {
+        fail Error.InvalidField { field: field.clone(), at: 0, detail: "$field cannot be '-'; use .None for NILVALUE" }
+    }
+    if bs.len() > max_len {
+        fail Error.InvalidField {
+            field: field.clone()
+            at: 0
+            detail: "$field length ${bs.len()} exceeds RFC 5424 maximum of $max_len bytes"
+        }
+    }
+    for i in 0..bs.len() {
+        if !is_print_us_ascii(bs[i]) {
+            fail Error.InvalidField {
+                field: field.clone()
+                at: i
+                detail: "$field must contain only PRINTUSASCII bytes (0x21..=0x7E)"
+            }
+        }
+    }
+}
+
+priv fn starts_with_utf8_bom(bs: [u8]) -> bool {
+    bs.len() >= 3 && bs[0] == 0xEF && bs[1] == 0xBB && bs[2] == 0xBF
+}
+
+priv fn trim_newline_if_enabled(input: [u8], trim: bool) -> [u8] {
+    if !trim || input.is_empty() {
+        return input
+    }
+    let end = input.len()
+    if input[end - 1] == '\n' {
+        end -= 1
+        if end > 0 && input[end - 1] == '\r' {
+            end -= 1
+        }
+    }
+    input[0..end]
+}

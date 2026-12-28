@@ -1,0 +1,98 @@
+/// Exhaustive unit tests for syslog PRI, Facility, and Severity (RFC 5424 §6.2.1 & RFC 3164 §4.1.1).
+namespace syslog
+
+test "all 192 PRI values round-trip across code, facility/severity, format, and parse" {
+    for code in 0u8..=MAX_PRI {
+        let pri = Priority.from_u8(code)?
+        assert pri.code() == code
+        assert pri.facility.code() == code / 8
+        assert pri.severity.code() == code % 8
+
+        let formatted = pri.format()
+        assert formatted == "<$code>"
+        let parsed = Priority.parse(formatted)?
+        assert parsed == pri
+    }
+}
+
+test "facility and severity numeric bounds reject values above maximum" {
+    assert (try Facility.from_u8(24)) is .Err(.InvalidPriority { .. })
+    assert (try Facility.from_u8(255)) is .Err(.InvalidPriority { .. })
+    assert (try Severity.from_u8(8)) is .Err(.InvalidPriority { .. })
+    assert (try Severity.from_u8(255)) is .Err(.InvalidPriority { .. })
+    assert (try Priority.from_u8(192)) is .Err(.InvalidPriority { .. })
+    assert (try Priority.from_u8(255)) is .Err(.InvalidPriority { .. })
+}
+
+test "facility and severity names and aliases round-trip case-insensitively" {
+    for f_code in 0u8..=MAX_FACILITY {
+        let f = Facility.from_u8(f_code)?
+        let name = f.name()
+        assert Facility.from_name(name)? == f
+    }
+    assert Facility.from_name("KERN")? == .Kern
+    assert Facility.from_name("Kernel")? == .Kern
+    assert Facility.from_name("cron")? == .Clock
+    assert Facility.from_name("CRON2")? == .Clock2
+    assert Facility.from_name("security")? == .Auth
+    assert Facility.from_name("security2")? == .Authpriv
+    assert Facility.from_name("logaudit")? == .LogAudit
+    assert Facility.from_name("logalert")? == .LogAlert
+    assert Facility.from_name("Local7")? == .Local7
+    assert (try Facility.from_name("local8")) is .Err(.InvalidPriority { .. })
+    assert (try Facility.from_name("")) is .Err(.InvalidPriority { .. })
+
+    for s_code in 0u8..=MAX_SEVERITY {
+        let s = Severity.from_u8(s_code)?
+        assert Severity.from_name(s.name())? == s
+    }
+    assert Severity.from_name("EMERGENCY")? == .Emergency
+    assert Severity.from_name("panic")? == .Emergency
+    assert Severity.from_name("Critical")? == .Critical
+    assert Severity.from_name("error")? == .Error
+    assert Severity.from_name("warn")? == .Warning
+    assert Severity.from_name("informational")? == .Info
+    assert (try Severity.from_name("trace")) is .Err(.InvalidPriority { .. })
+}
+
+test "PRI wire syntax rejects malformed inputs and leading zeros in strict mode" {
+    assert (try Priority.parse("")) is .Err(.Truncated { at: 0, .. })
+    assert (try Priority.parse("13>")) is .Err(.InvalidPriority { at: 0, .. })
+    assert (try Priority.parse("<13")) is .Err(.Truncated { at: 3, .. })
+    assert (try Priority.parse("<>")) is .Err(.InvalidPriority { at: 1, .. })
+    assert (try Priority.parse("<192>")) is .Err(.InvalidPriority { at: 0, .. })
+    assert (try Priority.parse("<999>")) is .Err(.InvalidPriority { at: 0, .. })
+    assert (try Priority.parse("<1234>")) is .Err(.InvalidPriority { at: 4, .. })
+    assert (try Priority.parse("<-1>")) is .Err(.InvalidPriority { at: 1, .. })
+    assert (try Priority.parse("<1a>")) is .Err(.InvalidPriority { at: 2, .. })
+    assert (try Priority.parse("<13>extra")) is .Err(.TrailingBytes { at: 4, remaining: 5 })
+
+    // Strict mode forbids leading zeros except single `<0>`.
+    assert Priority.parse("<0>")?.code() == 0
+    assert (try Priority.parse("<00>")) is .Err(.InvalidPriority { at: 1, .. })
+    assert (try Priority.parse("<01>")) is .Err(.InvalidPriority { at: 1, .. })
+    assert (try Priority.parse("<007>")) is .Err(.InvalidPriority { at: 1, .. })
+
+    // Internal parser allows leading zeros when enabled.
+    let pos: u64 = 0
+    let p = parse_pri_at("<007>", mut pos, true)?
+    assert p.code() == 7
+    assert pos == 5
+}
+
+test "RFC 5424 and RFC 3164 canonical PRI vectors" {
+    // <34> = auth (4) * 8 + crit (2)
+    let p34 = Priority.parse("<34>")?
+    assert p34.facility == .Auth
+    assert p34.severity == .Critical
+
+    // <165> = local4 (20) * 8 + notice (5)
+    let p165 = Priority.parse("<165>")?
+    assert p165.facility == .Local4
+    assert p165.severity == .Notice
+
+    // <13> = user (1) * 8 + notice (5) = RFC 3164 §4.3.3 default
+    assert Priority.default_rfc3164() == Priority.from_u8(13)?
+    assert Priority.default_rfc3164().facility == .User
+    assert Priority.default_rfc3164().severity == .Notice
+}

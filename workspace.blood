@@ -1,0 +1,6 @@
+/// `blood-syslog` workspace: pure-Blood, capability-free RFC 5424 and RFC 3164 syslog
+/// parser, formatter, structured data codec, and RFC 6587 Sans-I/O stream framer.
+Workspace {
+    toolchain: "0.0.22"
+    members: [".", "examples"]
+}
